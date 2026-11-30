@@ -94,5 +94,17 @@
   "oauth": {
     "client_secret_file": "google_client_secret.json",
     "token_file": "google_token.json"
+  },
+  "print": {
+    "enabled": false,
+    "printer_name": "YOUR_WINDOWS_PRINTER_NAME",
+    "paper_size": "A4",
+    "background": "white",
+    "duplex": false,
+    "grayscale": false,
+    "earliest_time": "07:45",
+    "latest_time": "10:00",
+    "clear_stale_jobs": true,
+    "skip_if_offline": false
   }
 }

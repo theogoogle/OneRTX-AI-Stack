@@ -10,9 +10,15 @@ const { execFileSync } = require('child_process');
 let jsonPath = null;
 let outDir = '.';
 let configPath = null;
+let printA4 = false;
+let printBg = null;
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === '--config' && process.argv[i + 1]) {
     configPath = process.argv[++i];
+  } else if (process.argv[i] === '--print-a4') {
+    printA4 = true;
+  } else if (process.argv[i] === '--print-bg' && process.argv[i + 1]) {
+    printBg = process.argv[++i];
   } else if (!jsonPath) {
     jsonPath = process.argv[i];
   } else if (outDir === '.') {
@@ -88,7 +94,24 @@ const coming = (ed.coming_up || []).length ? `${ed.coming_up_note ? `<p class="n
 const talk = (ed.talk || []).length ? `<section class="talk float"><h2>Talk at the table</h2><ol>${ed.talk.map(q => `<li>${rich(q)}</li>`).join('')}</ol></section>` : '';
 
 const weekTitle = ed.week_title || (/weekend/i.test(ed.edition_label || '') ? 'The weekend ahead' : 'The week ahead');
-const html = `<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><title>${esc(mastTitle)} · ${esc(ed.date_long)}</title><style>${fonts}\n${css}</style></head><body>
+const printCfg = (cfg && cfg.print) || {};
+const resolvedPrintBg = String(printBg || printCfg.background || 'white').toLowerCase();
+const printOverrideCss = `
+:root{${resolvedPrintBg === 'cream' ? '' : '--paper:#FFFFFF;--box:#F6F6F3;'}}
+html,body{background:var(--paper) !important}
+body{padding:18px 24px 20px;line-height:1.38}
+.cols{grid-template-columns:1.12fr 1px 1fr 1px 1fr;gap:0 15px;padding-top:10px}
+section+section{margin-top:12px}
+.day{padding:4.5px 0}
+.item{padding:0 0 6px;margin-bottom:6px}
+.kid{padding-bottom:6px;margin-bottom:6px}
+ul.watch li{padding:0 0 5px 13px;margin-bottom:5px}
+.talk{padding:8px 11px 8px;margin-top:12px}
+.foot{margin-top:12px;padding-top:5px}
+`;
+
+function buildHtml(extraCss, fitScript) {
+  return `<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><title>${esc(mastTitle)} · ${esc(ed.date_long)}</title><style>${fonts}\n${css}\n${extraCss || ''}</style></head><body>
 <div class="topbar"></div>
 <header class="mast"><div class="l">${esc(ed.edition_label || 'Breakfast edition')}</div><h1>${esc(mastTitle)}</h1><div class="r">${esc(locLabel)}</div></header>
 <div class="lede"><div><div class="date">${esc(ed.date_long)}</div><p>${rich(ed.lede)}</p></div><div class="vr"></div>${weather}</div>
@@ -103,11 +126,15 @@ window.__ftDone = document.fonts.ready.then(function () {
   var cols = [].slice.call(document.querySelectorAll('main.cols > div:not(.vr)'));
   var floats = [].slice.call(document.querySelectorAll('main.cols .float'));
   var used = function (c) { return c.lastElementChild ? c.lastElementChild.getBoundingClientRect().bottom - c.getBoundingClientRect().top : 0; };
-  floats.forEach(function (f) { f.remove(); });
-  floats.forEach(function (f) {
-    var target = cols.reduce(function (a, c) { return used(c) < used(a) ? c : a; });
-    target.appendChild(f);
-  });
+  function balance() {
+    floats.forEach(function (f) { f.remove(); });
+    floats.forEach(function (f) {
+      var target = cols.reduce(function (a, c) { return used(c) < used(a) ? c : a; });
+      target.appendChild(f);
+    });
+  }
+  ${fitScript || `
+  balance();
   var h = Math.ceil(document.body.getBoundingClientRect().height);
   var st = document.createElement('style');
   st.textContent = '@page{size:794px ' + (h + 2) + 'px;margin:0}';
@@ -115,9 +142,45 @@ window.__ftDone = document.fonts.ready.then(function () {
   var heights = cols.map(used);
   var spread = Math.round(Math.max.apply(null, heights) - Math.min.apply(null, heights));
   return { height: h, columns: heights.map(Math.round), spread: spread, balanced: spread < 220 };
+  `}
 });
 <\/script>
 </body></html>`;
+}
+
+const fitA4Script = `
+  var TARGET_RATIO = 1.425; // Matches A4 portrait printable area (196mm x 283mm)
+  var MIN_W = 794, MAX_W = 1160;
+  function measureAt(w) {
+    document.body.style.width = w + 'px';
+    balance();
+    var h = Math.ceil(document.body.getBoundingClientRect().height);
+    return { width: w, height: h, ratio: h / w };
+  }
+  var best = measureAt(MIN_W);
+  if (best.ratio > TARGET_RATIO) {
+    var lo = MIN_W, hi = MAX_W;
+    best = measureAt(hi);
+    if (best.ratio <= TARGET_RATIO) {
+      for (var step = 0; step < 7; step++) {
+        var mid = Math.round((lo + hi) / 2);
+        var m = measureAt(mid);
+        if (m.ratio <= TARGET_RATIO) {
+          best = m;
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      best = measureAt(best.width);
+    }
+  }
+  var heights = cols.map(used);
+  var spread = Math.round(Math.max.apply(null, heights) - Math.min.apply(null, heights));
+  return { width: best.width, height: best.height, ratio: Number(best.ratio.toFixed(3)), columns: heights.map(Math.round), spread: spread };
+`;
+
+const html = buildHtml('', '');
 
 // ---------- render ----------
 fs.mkdirSync(outDir, { recursive: true });
@@ -203,7 +266,33 @@ function loadPlaywright() {
         margin: { top: 0, right: 0, bottom: 0, left: 0 },
         pageRanges: '1'
       });
-      console.log(JSON.stringify({ engine: 'playwright', pdf: pdfPath, preview: pngPath, html: path.resolve(base + '.html'), ...info }));
+
+      let printMeta = {};
+      if (printA4) {
+        const printHtmlPath = path.resolve(base + '-print.html');
+        const printPngPath = path.resolve(base + '-print.png');
+        fs.writeFileSync(printHtmlPath, buildHtml(printOverrideCss, fitA4Script), 'utf8');
+        const pPage = await browser.newPage({ viewport: { width: 1200, height: 1700 }, deviceScaleFactor: 3 });
+        try {
+          await pPage.goto(pathToFileURL(printHtmlPath).href, { waitUntil: 'load' });
+          const pInfo = await pPage.evaluate(() => window.__ftDone);
+          await pPage.setViewportSize({ width: pInfo.width, height: pInfo.height });
+          await pPage.screenshot({ path: printPngPath, fullPage: true });
+          printMeta = {
+            print_png: printPngPath,
+            print_bg: resolvedPrintBg,
+            print_width: pInfo.width,
+            print_height: pInfo.height,
+            print_ratio: pInfo.ratio,
+            print_spread: pInfo.spread,
+          };
+        } finally {
+          await pPage.close();
+          try { fs.unlinkSync(printHtmlPath); } catch { /* ignore */ }
+        }
+      }
+
+      console.log(JSON.stringify({ engine: 'playwright', pdf: pdfPath, preview: pngPath, html: path.resolve(base + '.html'), ...info, ...printMeta }));
     } finally {
       await browser.close();
     }

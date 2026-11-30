@@ -11,6 +11,8 @@ param(
     [switch]$NoDraft,
     [switch]$NoMemory,
     [switch]$NoVision,
+    [switch]$Print,
+    [switch]$NoPrint,
     [string]$Instructions = ''
 )
 $ErrorActionPreference = 'Continue'
@@ -35,6 +37,8 @@ try {
     if ($NoDraft) { $argsList += '--no-draft' }
     if ($NoMemory) { $argsList += '--no-memory' }
     if ($NoVision) { $argsList += '--no-vision' }
+    if ($Print) { $argsList += '--print' }
+    if ($NoPrint) { $argsList += '--no-print' }
     if ($Instructions) { $argsList += @('--instructions', $Instructions) }
 
     Log ("starting: python " + ($argsList -join ' '))

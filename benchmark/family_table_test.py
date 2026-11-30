@@ -495,6 +495,62 @@ def test_streaming_and_timeout_retry():
     print("  [PASS] streaming SSE client (first-token -> idle timeout) + TimeoutError automatic retry")
 
 
+def test_print_a4_render_and_schedule_guard():
+    from datetime import datetime
+
+    cfg = _example_cfg()
+    cfg["print"] = {
+        "enabled": True,
+        "printer_name": "Sample Printer",
+        "paper_size": "A4",
+        "background": "white",
+        "earliest_time": "07:45",
+        "latest_time": "10:00",
+    }
+
+    # Morning guard cases
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-11-30", datetime(2026, 11, 30, 7, 41, 0), "auto")
+    assert ok and reason == "wait_until_07:45" and wait_s == 240, (ok, reason, wait_s)
+
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-11-30", datetime(2026, 11, 30, 7, 48, 0), "auto")
+    assert ok and reason == "morning_window" and wait_s == 0, (ok, reason, wait_s)
+
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-11-30", datetime(2026, 11, 30, 14, 30, 0), "auto")
+    assert (not ok) and "outside_morning_window" in reason, (ok, reason, wait_s)
+
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-12-01", datetime(2026, 11, 30, 7, 48, 0), "auto")
+    assert (not ok) and reason == "not_today_edition", (ok, reason, wait_s)
+
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-12-01", datetime(2026, 11, 30, 14, 30, 0), "force")
+    assert ok and reason == "forced" and wait_s == 0, (ok, reason, wait_s)
+
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-11-30", datetime(2026, 11, 30, 7, 48, 0), "off")
+    assert (not ok) and reason == "disabled_by_flag", (ok, reason, wait_s)
+
+    # Render white-background A4 print PNG via Playwright
+    met = _sample_met(is_weekend=False)
+    ed = ft.lock_deterministic_fields(_sample_edition(is_weekend=False), met, cfg)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        ed_path = tdp / "edition.json"
+        ed_path.write_text(json.dumps(ed, ensure_ascii=False, indent=2), encoding="utf-8")
+        info = ft.render_broadsheet(ed_path, tdp, FT_DIR / "config.example.json", print_a4=True, print_bg="white")
+        print_png = Path(info["print_png"])
+        assert print_png.is_file() and print_png.stat().st_size > 50_000, info
+        assert info.get("print_bg") == "white"
+        assert info.get("print_ratio", 99) <= 1.44, f"Expected A4 portrait aspect ratio <= 1.44, got {info}"
+        try:
+            from PIL import Image  # type: ignore
+
+            with Image.open(print_png) as im:
+                assert im.width >= 2300, f"Expected ~300 DPI print width >= 2300px, got {im.size}"
+                corner = im.convert("RGB").getpixel((5, 5))
+                assert corner == (255, 255, 255), f"Expected pure white print background, got {corner}"
+        except ImportError:
+            pass
+    print(f"  [PASS] A4 white print PNG ({info['print_width']}x{info['print_height']} CSS @3x, ratio={info['print_ratio']}) + 07:45 guard")
+
+
 def main() -> int:
     tests = [
         test_metoffice_script,
@@ -502,6 +558,7 @@ def main() -> int:
         test_audit_catches_all_violations,
         test_pipeline_aborts_on_unresolved_privacy_violation,
         test_streaming_and_timeout_retry,
+        test_print_a4_render_and_schedule_guard,
         test_broadsheet_playwright_render_and_mime,
         test_router_family_table_wiring,
         test_google_workspace_routing,

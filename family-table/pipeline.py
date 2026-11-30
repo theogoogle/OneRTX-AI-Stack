@@ -331,12 +331,143 @@ def fetch_metoffice(target_arg: str | None, config_path: Path) -> dict[str, Any]
     return json.loads(res.stdout)
 
 
-def render_broadsheet(edition_path: Path, out_dir: Path, config_path: Path) -> dict[str, Any]:
+def render_broadsheet(
+    edition_path: Path,
+    out_dir: Path,
+    config_path: Path,
+    *,
+    print_a4: bool = False,
+    print_bg: str | None = None,
+) -> dict[str, Any]:
     cmd = [_find_node(), str(_HERE / "build_broadsheet.js"), str(edition_path), str(out_dir), "--config", str(config_path)]
+    if print_a4:
+        cmd.append("--print-a4")
+        if print_bg:
+            cmd.extend(["--print-bg", str(print_bg)])
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=90, creationflags=NO_WINDOW)
     if res.returncode != 0:
         raise RuntimeError(f"build_broadsheet.js failed ({res.returncode}): {(res.stderr or res.stdout)[:500]}")
     return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def _parse_hhmm(val: str, default_h: int, default_m: int) -> tuple[int, int]:
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(val or ""))
+    if not m:
+        return default_h, default_m
+    h, mn = int(m.group(1)), int(m.group(2))
+    if 0 <= h <= 23 and 0 <= mn <= 59:
+        return h, mn
+    return default_h, default_m
+
+
+def _should_auto_print(
+    cfg: dict[str, Any],
+    file_date: str,
+    now: datetime | None = None,
+    print_mode: str = "auto",
+) -> tuple[bool, str, int]:
+    """Return (should_print, reason, wait_seconds) for deterministic morning-only auto-printing."""
+    mode = (print_mode or "auto").strip().lower()
+    if mode == "off":
+        return False, "disabled_by_flag", 0
+
+    pcfg = cfg.get("print") or {}
+    printer_name = str(pcfg.get("printer_name") or "").strip()
+    if not printer_name or printer_name == "YOUR_WINDOWS_PRINTER_NAME":
+        return False, "no_printer_configured", 0
+
+    if mode == "force":
+        return True, "forced", 0
+
+    if not bool(pcfg.get("enabled")):
+        return False, "disabled_in_config", 0
+
+    cur = now or datetime.now()
+    if str(file_date) != cur.strftime("%Y-%m-%d"):
+        return False, "not_today_edition", 0
+
+    eh, em = _parse_hhmm(str(pcfg.get("earliest_time") or "07:45"), 7, 45)
+    lh, lm = _parse_hhmm(str(pcfg.get("latest_time") or "10:00"), 10, 0)
+    earliest = cur.replace(hour=eh, minute=em, second=0, microsecond=0)
+    latest = cur.replace(hour=lh, minute=lm, second=0, microsecond=0)
+
+    if cur > latest:
+        return False, f"outside_morning_window_after_{lh:02d}:{lm:02d}", 0
+    if cur < earliest:
+        wait_s = int((earliest - cur).total_seconds())
+        if wait_s > 7200:
+            return False, f"too_early_before_{eh:02d}:{em:02d}", 0
+        return True, f"wait_until_{eh:02d}:{em:02d}", wait_s
+    return True, "morning_window", 0
+
+
+def print_broadsheet_a4(
+    image_path: Path,
+    cfg: dict[str, Any],
+    subject_date: str,
+    *,
+    wait_seconds: int = 0,
+    dry_run: bool = False,
+    progress_cb: Callable[[str, bool], None] | None = None,
+) -> dict[str, Any]:
+    """Silently print the 1-page white-background A4 broadsheet PNG via Windows .NET PrintDocument."""
+    pcfg = cfg.get("print") or {}
+    printer_name = str(pcfg.get("printer_name") or "").strip()
+    if not printer_name:
+        return {"ok": False, "skipped": True, "reason": "no_printer_configured"}
+    if not image_path.is_file():
+        return {"ok": False, "error": f"Print image not found: {image_path}"}
+
+    if wait_seconds > 0 and not dry_run:
+        earliest_lbl = str(pcfg.get("earliest_time") or "07:45")
+        _emit_progress(progress_cb, f"⏰ Waiting {wait_seconds}s until {earliest_lbl} before printing…")
+        time.sleep(wait_seconds)
+
+    script = _HERE / "print_broadsheet.ps1"
+    if not script.is_file():
+        return {"ok": False, "error": f"Missing print script: {script}"}
+
+    doc_title = f"{cfg.get('edition_title') or 'The Family Table'} - {subject_date}"
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script),
+        "-ImagePath",
+        str(image_path),
+        "-PrinterName",
+        printer_name,
+        "-DocumentName",
+        doc_title,
+        "-PaperSize",
+        str(pcfg.get("paper_size") or "A4"),
+    ]
+    if pcfg.get("duplex"):
+        cmd.append("-Duplex")
+    if pcfg.get("grayscale"):
+        cmd.append("-Grayscale")
+    if pcfg.get("clear_stale_jobs", True):
+        cmd.append("-ClearStaleJobs")
+    if pcfg.get("skip_if_offline"):
+        cmd.append("-SkipIfOffline")
+    if dry_run:
+        cmd.append("-DryRun")
+
+    _emit_progress(progress_cb, f"🖨️ Sending 1-page A4 broadsheet to {printer_name}…")
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=90, creationflags=NO_WINDOW)
+    raw = (res.stdout or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw.splitlines()[-1])
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    if res.returncode != 0:
+        return {"ok": False, "error": (res.stderr or raw or f"exit {res.returncode}")[:400]}
+    return {"ok": True, "raw": raw[:300]}
 
 
 # ------------------------------------------------------------------ Local LLM calls
@@ -746,6 +877,7 @@ def run_pipeline(
     update_memory: bool = True,
     enable_vision_qa: bool = True,
     wait_stack: bool = True,
+    print_mode: str = "auto",
     extra_instructions: str = "",
     snapshot_in: str | Path | None = None,
     snapshot_out: str | Path | None = None,
@@ -863,9 +995,15 @@ def run_pipeline(
     edition_path = editions_dir / f"edition-{file_date}.json"
     edition_path.write_text(json.dumps(ed, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Render PDF + PNG
+    # Decide if this run should also render a crisp white-background A4 print copy
+    want_print_initial, print_reason_initial, _ = _should_auto_print(cfg, file_date, datetime.now(), print_mode)
+    print_bg = str((cfg.get("print") or {}).get("background") or "white")
+
+    # Render PDF + PNG (+ optional A4 print PNG)
     _emit_progress(progress_cb, "📰 Rendering 1-page broadsheet PDF & preview PNG…")
-    render_info = render_broadsheet(edition_path, out_dir, cfg_file)
+    render_info = render_broadsheet(
+        edition_path, out_dir, cfg_file, print_a4=want_print_initial, print_bg=print_bg
+    )
 
     # Gemma 4 Vision QA + optional 1-turn balance polish
     vision_qa: dict[str, Any] | None = None
@@ -902,7 +1040,9 @@ def run_pipeline(
                 bak_json = editions_dir / f"edition-{file_date}.v1.json"
                 shutil.copy2(edition_path, bak_json)
                 edition_path.write_text(json.dumps(ed_pol, ensure_ascii=False, indent=2), encoding="utf-8")
-                render_v2 = render_broadsheet(edition_path, out_dir, cfg_file)
+                render_v2 = render_broadsheet(
+                    edition_path, out_dir, cfg_file, print_a4=want_print_initial, print_bg=print_bg
+                )
                 old_spread = int(render_info.get("spread") or 9999)
                 new_spread = int(render_v2.get("spread") or 9999)
                 if new_spread <= old_spread or (vision_qa and vision_qa.get("verdict") == "FIX"):
@@ -912,7 +1052,9 @@ def run_pipeline(
                     bak_json.unlink(missing_ok=True)
                 else:
                     shutil.copy2(bak_json, edition_path)
-                    render_info = render_broadsheet(edition_path, out_dir, cfg_file)
+                    render_info = render_broadsheet(
+                        edition_path, out_dir, cfg_file, print_a4=want_print_initial, print_bg=print_bg
+                    )
                     bak_json.unlink(missing_ok=True)
         except Exception as e:
             _log(f"Layout polish skipped (kept v1): {e}")
@@ -940,6 +1082,31 @@ def run_pipeline(
                 creds, recipients, subject, body_md, Path(render_info["pdf"])
             )
 
+    # Best-effort deterministic morning print (never fails Gmail draft delivery if printer is off)
+    print_result: dict[str, Any] = {"skipped": True, "reason": print_reason_initial}
+    want_print_now, print_reason_now, wait_print_s = _should_auto_print(cfg, file_date, datetime.now(), print_mode)
+    if want_print_now:
+        try:
+            print_img = Path(render_info["print_png"]) if render_info.get("print_png") else None
+            if not print_img or not print_img.is_file():
+                render_info = render_broadsheet(edition_path, out_dir, cfg_file, print_a4=True, print_bg=print_bg)
+                print_img = Path(render_info["print_png"]) if render_info.get("print_png") else None
+            if print_img and print_img.is_file():
+                print_result = print_broadsheet_a4(
+                    print_img,
+                    cfg,
+                    met["subject_date"],
+                    wait_seconds=wait_print_s,
+                    progress_cb=progress_cb,
+                )
+            else:
+                print_result = {"ok": False, "error": "A4 print image was not generated."}
+        except Exception as e:
+            _log(f"Print step failed (non-fatal): {e}")
+            print_result = {"ok": False, "error": str(e)}
+    else:
+        print_result = {"skipped": True, "reason": print_reason_now}
+
     elapsed_s = round(time.time() - t0, 1)
     summary = {
         "ok": True,
@@ -952,6 +1119,7 @@ def run_pipeline(
         "body_md": str(body_path),
         "pdf": render_info.get("pdf"),
         "preview_png": render_info.get("preview"),
+        "print_png": render_info.get("print_png"),
         "html": render_info.get("html"),
         "render": {
             "engine": render_info.get("engine"),
@@ -959,6 +1127,9 @@ def run_pipeline(
             "columns": render_info.get("columns"),
             "spread": render_info.get("spread"),
             "balanced": render_info.get("balanced"),
+            "print_width": render_info.get("print_width"),
+            "print_height": render_info.get("print_height"),
+            "print_ratio": render_info.get("print_ratio"),
         },
         "audit_issues_remaining": audit_issues,
         "repaired_audit": repaired_audit,
@@ -966,12 +1137,14 @@ def run_pipeline(
         "polished_layout": polished_layout,
         "memory_update": memory_result,
         "gmail_draft": draft_result,
+        "print": print_result,
         "elapsed_s": elapsed_s,
     }
     _emit_progress(
         progress_cb,
         f"📰 {cfg.get('edition_title') or 'The Family Table'} ({met['subject_date']}) ready in {elapsed_s}s"
-        + (f" · draft {draft_result.get('action')}" if draft_result.get("draft_id") else ""),
+        + (f" · draft {draft_result.get('action')}" if draft_result.get("draft_id") else "")
+        + (" · printed A4" if print_result.get("printed") else ""),
         done=True,
     )
     return summary
@@ -987,6 +1160,8 @@ def main() -> int:
     ap.add_argument("--no-memory", action="store_true", help="Skip appending to Google Sheets Memory Tracker")
     ap.add_argument("--no-vision", action="store_true", help="Skip Gemma 4 Vision QA pass")
     ap.add_argument("--no-wait-stack", action="store_true", help="Do not wait/kick start-llm-stack.ps1")
+    ap.add_argument("--print", dest="force_print", action="store_true", help="Force printing the A4 copy right away")
+    ap.add_argument("--no-print", action="store_true", help="Skip printing even during the morning auto-print window")
     ap.add_argument("--instructions", default="", help="Optional editorial note for this run")
     ap.add_argument("--snapshot-in", default=None, help="Load collected inputs from a local snapshot JSON")
     ap.add_argument("--snapshot-out", default=None, help="Save collected inputs to a local snapshot JSON")
@@ -1001,6 +1176,8 @@ def main() -> int:
             sys.stderr.write("EVENT:" + json.dumps({"description": msg, "done": done}, ensure_ascii=False) + "\n")
             sys.stderr.flush()
 
+    print_mode = "off" if args.no_print else ("force" if args.force_print else "auto")
+
     try:
         res = run_pipeline(
             target_date=target,
@@ -1009,6 +1186,7 @@ def main() -> int:
             update_memory=not args.no_memory,
             enable_vision_qa=not args.no_vision,
             wait_stack=not args.no_wait_stack,
+            print_mode=print_mode,
             extra_instructions=args.instructions,
             snapshot_in=args.snapshot_in,
             snapshot_out=args.snapshot_out,
