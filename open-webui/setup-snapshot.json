@@ -343,6 +343,25 @@
       "is_active": 1
     },
     {
+      "id": "local-qwen4",
+      "base_model_id": null,
+      "name": "local-qwen4",
+      "params": {},
+      "meta": {
+        "profile_image_url": null,
+        "background_image_url": null,
+        "description": "Alias for Qwen 4 Trial (hidden)",
+        "i18n": null,
+        "capabilities": null,
+        "knowledge": null,
+        "subagents": null,
+        "voice": null,
+        "voice_avatar": null,
+        "hidden": true
+      },
+      "is_active": 1
+    },
+    {
       "id": "local-screen",
       "base_model_id": null,
       "name": "local-screen",
@@ -541,6 +560,53 @@
         "profile_image_url": null,
         "background_image_url": null,
         "description": null,
+        "i18n": null,
+        "capabilities": null,
+        "knowledge": null,
+        "subagents": null,
+        "voice": null,
+        "voice_avatar": null,
+        "hidden": true
+      },
+      "is_active": 1
+    },
+    {
+      "id": "qwen4",
+      "base_model_id": null,
+      "name": "🧪 Qwen 4 (Trial)",
+      "params": {},
+      "meta": {
+        "profile_image_url": null,
+        "background_image_url": null,
+        "description": "Trial: Qwen 4 35B-A3B MoE (Unsloth UD-Q4_K_XL + BF16 vision, 256K ctx) — test side-by-side alongside Pro",
+        "i18n": null,
+        "capabilities": null,
+        "knowledge": null,
+        "subagents": null,
+        "voice": null,
+        "voice_avatar": null,
+        "hidden": false,
+        "toolIds": [
+          "generate_slides",
+          "google_workspace",
+          "youtube_transcript",
+          "export_document",
+          "deep_research",
+          "smart_visuals",
+          "market_finance"
+        ]
+      },
+      "is_active": 1
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "base_model_id": null,
+      "name": "Qwen 4 35B",
+      "params": {},
+      "meta": {
+        "profile_image_url": null,
+        "background_image_url": null,
+        "description": "Raw LM Studio Qwen 4 35B-A3B (hidden; use Qwen 4 Trial)",
         "i18n": null,
         "capabilities": null,
         "knowledge": null,
@@ -890,6 +956,7 @@
       "fast",
       "flash",
       "deep",
+      "qwen4",
       "think",
       "voice",
       "qwen3.5-4b-3d-coder",
@@ -897,7 +964,8 @@
       "lfm3-1.7b",
       "qwen3.5-4b",
       "qwen3.6-35b-a3b",
-      "qwen3.8-27b-gsq-rco"
+      "qwen3.8-27b-gsq-rco",
+      "qwen4-35b-a3b"
     ],
     "ui.prompt_suggestions": null,
     "ui.prompt_suggestions_i18n": {},

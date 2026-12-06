@@ -79,6 +79,7 @@ MODELS = {
     "fast": "gemma-4-12b-it-qat",
     "code": "qwen3.8-27b-gsq-rco",
     "deep": "qwen3.6-35b-a3b",
+    "qwen4": "qwen4-35b-a3b",
     "3d": "qwen3.5-4b-3d-coder",
     "screen": "northcua-nano",
     "flash": "qwen3.5-4b",            # unsloth Qwen3.5-4B UD-Q4_K_XL, CPU only, always loaded (2026-11-07)
@@ -91,6 +92,8 @@ RAW_MODEL_TIER = {
     MODELS["code"]: "think",
     "qwen3.8-27b-gsq-rco@iq3_s": "think",
     MODELS["deep"]: "deep",
+    MODELS["qwen4"]: "qwen4",
+    "qwen4-35b-a3b@q4_k_xl": "qwen4",
     MODELS["fast"]: "fast",
     "unsloth/gemma-4-12b-it-qat": "fast",
     "gemma-4-12b-it-qat": "fast",
@@ -112,6 +115,7 @@ MODEL_LABELS = {
     "think": "\U0001f4bb Coding / Planning",
     "deep": "\U0001f9e0 Pro",
     "pro": "\U0001f9e0 Pro",
+    "qwen4": "\U0001f9ea Qwen 4 (Trial)",
     "3d": "\U0001f9ca 3D Scene Generator",
     "screen": "\U0001f5a5️ Computer use",
     "flash": "⚡ Flash (CPU)",
@@ -123,6 +127,7 @@ MODEL_LABELS = {
     "lfm3-1.7b": "LFM3 1.7B (CPU)",
     "qwen3.5-4b": "Qwen 3.5 4B (CPU)",
     "qwen3.6-35b-a3b": "Qwen 3.6 35B",
+    "qwen4-35b-a3b": "Qwen 4 35B",
     "qwen3.5-4b-3d-coder": "\U0001f9ca 3D Scene Generator",
     "qwen3.8-27b-gsq-rco": "Qwen 3.8 27B (IQ3_S)",
     "northcua-nano": "Northcua Nano 9B",
@@ -582,7 +587,7 @@ CODING_ROUTE_SCHEMA = {"type": "json_schema", "json_schema": {"name": "coding_ro
     "required": ["shape", "domain"],
     "additionalProperties": False}}}
 
-TIERS = ("fast", "code", "think", "deep", "3d", "screen", "flash")
+TIERS = ("fast", "code", "think", "deep", "qwen4", "3d", "screen", "flash")
 
 # ---------------------------------------------------------------- state
 _lock = threading.Lock()
@@ -1735,7 +1740,7 @@ EXPLICIT_WEB_IN_IMAGE_RE = re.compile(
 def add_live_info(body, door, tier, reason, model=None, models=None, on_status=None, rich_citations=False):
     """Web search / weather for messages that need live facts. Returns log info (or None when not considered)."""
     force = door == "openai" and "search_web" in tool_names(body)     # Open WebUI's Web Search switch is on
-    if tier not in ("fast", "think", "deep", "flash") or "uses tools" in reason:
+    if tier not in ("fast", "think", "deep", "qwen4", "flash") or "uses tools" in reason:
         return None
     if body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals"):
         return None
@@ -2174,9 +2179,9 @@ def decide(body, door):
 # Context windows set in each model's LM Studio config. An input that does not fit Qwen3.8 (64K) or Gemma (192K)
 # falls back to Pro (Qwen3.6, 256K) instead of failing with "exceeds the available context size".
 SCREEN_MIN_MAX_TOKENS = 8192   # NorthCUA reasons in <think> before each tool call / answer (2048 cut off on O2 Try 3)
-CONTEXT_WINDOW = {"fast": 196608, "code": 65536, "think": 65536, "deep": 262144, "flash": 32768}
+CONTEXT_WINDOW = {"fast": 196608, "code": 65536, "think": 65536, "deep": 262144, "qwen4": 262144, "flash": 32768}
 REPLY_ROOM = {"fast": 2048, "code": 4096, "think": THINK_BUDGET + 4096, "deep": DEEP_BUDGET + 4096,
-              "screen": SCREEN_MIN_MAX_TOKENS, "flash": 2048}
+              "qwen4": DEEP_BUDGET + 4096, "screen": SCREEN_MIN_MAX_TOKENS, "flash": 2048}
 TOO_LONG_FALLBACK = {"fast": "deep", "code": "deep", "think": "deep", "screen": "deep", "flash": "fast"}
 def _input_and_tools_tokens(body):
     return estimate_tokens(body) + int(len(json.dumps(body.get("tools", ""))) / 3.0)
@@ -2184,7 +2189,7 @@ def _input_and_tools_tokens(body):
 
 def fit_context(body, tier, reason, forced=False):
     """Only the hard window limit: requests exceeding 64K on Coding / Planning fall back to Pro (256K)."""
-    if tier not in CONTEXT_WINDOW:
+    if tier not in CONTEXT_WINDOW or tier not in TOO_LONG_FALLBACK:
         return tier, reason
     n = _input_and_tools_tokens(body)
     if n + REPLY_ROOM[tier] <= CONTEXT_WINDOW[tier]:
@@ -2196,7 +2201,7 @@ def fit_context(body, tier, reason, forced=False):
 def plan(tier, models, door="anthropic"):
     """tier -> (model_id, thinking, budget or None, note). Falls back when a model is not installed."""
     if tier == "background":   # titles/summaries: whichever chat model is already in memory, no swap
-        for m in (MODELS["code"], MODELS["fast"], MODELS["deep"]):
+        for m in (MODELS["code"], MODELS["fast"], MODELS["deep"], MODELS["qwen4"]):
             if is_loaded(models, m):
                 return m, False, None, "uses the model already loaded"
         if door == "openai":   # Open WebUI: its chats mostly go to Gemma, so load that one
@@ -2206,6 +2211,8 @@ def plan(tier, models, door="anthropic"):
         return MODELS["deep"], True, THINK_BUDGET, f"{MODELS['code']} not installed, using Pro (Qwen3.6)"
     if tier == "deep" and not installed(models, MODELS["deep"]):
         return MODELS["code"], True, THINK_BUDGET, "Pro (Qwen3.6) not installed, using Coding / Planning (Qwen3.8)"
+    if tier == "qwen4" and not installed(models, MODELS["qwen4"]):
+        return MODELS["deep"], True, DEEP_BUDGET, "Qwen 4 not installed, using Pro (Qwen3.6)"
     if tier in ("3d", "screen", "fast") and not installed(models, MODELS[tier]):
         return MODELS["code"], tier == "3d", None, f"{MODELS[tier]} not installed, using Qwen3.8"
     if tier == "flash" and not installed(models, FLASH_MODEL):
@@ -2216,6 +2223,7 @@ def plan(tier, models, door="anthropic"):
         "code": (MODELS["code"], False, None, ""),
         "think": (MODELS["code"], True, THINK_BUDGET, ""),
         "deep": (MODELS["deep"], True, DEEP_BUDGET, ""),
+        "qwen4": (MODELS["qwen4"], True, DEEP_BUDGET, ""),
         "3d": (MODELS["3d"], True, THREED_CODER_BUDGET, ""),
         "screen": (MODELS["screen"], True, None, ""),     # NorthCUA reasons before each action (model card)
     }.get(tier, (MODELS["code"], False, None, "unknown tier"))
@@ -2932,7 +2940,7 @@ class Handler(BaseHTTPRequestHandler):
         elif door == "openai" and thinking and budget and (sel := select_custom_tools(body))["tools"] and sel["budget"]:
             budget = sel["budget"]
             note = (note + "; " if note else "") + f"{sel['label'].lower()} thinking budget {budget}"
-        elif door == "openai" and thinking and budget and model in (MODELS["code"], MODELS["deep"]) and needs_coding_brief(tier, reason):
+        elif door == "openai" and thinking and budget and model in (MODELS["code"], MODELS["deep"], MODELS["qwen4"]) and needs_coding_brief(tier, reason):
             budget = max(budget, CODE_THINK_BUDGET)
             note = (note + "; " if note else "") + f"coding: thinking budget {budget}"
         entry = {"asked": asked, "tier": tier, "model": model, "thinking": thinking,
@@ -3274,7 +3282,7 @@ class Handler(BaseHTTPRequestHandler):
         msgs = body.get("messages") or []
         last_u = next((m for m in reversed(msgs) if m.get("role") == "user"), None)
         last_txt = user_text(last_u.get("content")) if last_u else ""
-        if tier in ("deep", "think") and THREED_WORDS.search(last_txt[:CLASSIFY_MAX_CHARS]) \
+        if tier in ("deep", "think", "qwen4") and THREED_WORDS.search(last_txt[:CLASSIFY_MAX_CHARS]) \
                 and not any(THREED_SYSTEM[:60] in user_text(m.get("content")) for m in msgs if m.get("role") in ("system", "developer")):
             inject_system(body, "openai", THREED_SYSTEM)
         long_html = html_files.find_latest_html(msgs, min_lines=LONG_CODE_SURGICAL_LINES)

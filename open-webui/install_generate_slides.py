@@ -26,7 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB_PATH = HERE / "data" / "webui.db"
 EXPORT_DIR = HERE / "data" / "cache" / "files"
-ATTACH_SIMPLE_MODELS = ("auto", "deep", "think", "fast", "code")
+ATTACH_SIMPLE_MODELS = ("auto", "deep", "qwen4", "think", "fast", "code")
 
 TOOLS_CONFIG = [
     {
