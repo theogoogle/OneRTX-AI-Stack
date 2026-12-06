@@ -35,48 +35,52 @@ def _example_cfg() -> dict:
 def _sample_met(is_weekend: bool = False) -> dict:
     if is_weekend:
         return {
-            "file_date": "2026-11-22",
-            "date_long": "Sunday 22 November 2026",
-            "subject_date": "Sun 22 Nov",
-            "dow_idx": 0,
+            "file_date": "2026-12-11",
+            "date_long": "Friday 11 December 2026",
+            "subject_date": "Fri 11 Dec",
+            "dow_idx": 5,
             "is_weekend": True,
+            "edition_type": "weekend",
             "edition_label": "Weekend edition",
             "week_title": "The weekend ahead",
-            "next_edition": "Monday, 8:00 am",
+            "next_edition": "Monday, 7:45 am",
             "children": [
                 {"name": "Child One", "tag": "Age 10 · Year 6"},
                 {"name": "Child Two", "tag": "22 months"},
             ],
             "week_days": [
-                {"iso": "2026-11-22", "day": "SUN", "num": "22", "weekday": "Sunday", "default_pickup": ""},
-                {"iso": "2026-11-23", "day": "MON", "num": "23", "weekday": "Monday", "default_pickup": "Parent A"},
+                {"iso": "2026-12-11", "day": "FRI", "num": "11", "weekday": "Friday", "default_pickup": "Parent A"},
+                {"iso": "2026-12-12", "day": "SAT", "num": "12", "weekday": "Saturday", "default_pickup": ""},
+                {"iso": "2026-12-13", "day": "SUN", "num": "13", "weekday": "Sunday", "default_pickup": ""},
+                {"iso": "2026-12-14", "day": "MON", "num": "14", "weekday": "Monday", "default_pickup": "Parent A"},
             ],
             "weather": {
                 "high": "10°",
                 "summary": "Sunny intervals",
                 "at8": "7°",
                 "rain": "10%",
-                "sunrise": "7:28 am",
-                "sunset": "4:02 pm",
-                "tomorrow": "Monday: 8° · Sunny",
+                "sunrise": "7:55 am",
+                "sunset": "3:52 pm",
+                "tomorrow": "Sat 10° Sunny · Sun 8° Showers",
                 "source": "Met Office · London",
             },
         }
     return {
-        "file_date": "2026-11-23",
-        "date_long": "Monday 23 November 2026",
-        "subject_date": "Mon 23 Nov",
+        "file_date": "2026-12-07",
+        "date_long": "Monday 7 December 2026",
+        "subject_date": "Mon 7 Dec",
         "dow_idx": 1,
         "is_weekend": False,
-        "edition_label": "Breakfast edition",
+        "edition_type": "weekly",
+        "edition_label": "Weekly edition",
         "week_title": "The week ahead",
-        "next_edition": "Tuesday, 8:00 am",
+        "next_edition": "Friday, 7:45 am",
         "children": [
             {"name": "Child One", "tag": "Age 10 · Year 6"},
             {"name": "Child Two", "tag": "22 months"},
         ],
         "week_days": [
-            {"iso": f"2026-11-{23 + i}", "day": d, "num": str(23 + i), "weekday": w, "default_pickup": p}
+            {"iso": f"2026-12-{7 + i:02d}", "day": d, "num": str(7 + i), "weekday": w, "default_pickup": p}
             for i, (d, w, p) in enumerate([
                 ("MON", "Monday", "Parent A"),
                 ("TUE", "Tuesday", "Parent B"),
@@ -92,9 +96,9 @@ def _sample_met(is_weekend: bool = False) -> dict:
             "summary": "Sunny",
             "at8": "3°",
             "rain": "under 5%",
-            "sunrise": "7:32 am",
-            "sunset": "4:01 pm",
-            "tomorrow": "Tuesday: 9° · Cloudy",
+            "sunrise": "7:50 am",
+            "sunset": "3:53 pm",
+            "tomorrow": "Tue 9° cloudy · Wed 8° rain · Thu 7° dry · Fri 9° dry",
             "source": "Met Office · London",
         },
     }
@@ -104,12 +108,18 @@ def _sample_edition(is_weekend: bool = False) -> dict:
     met = _sample_met(is_weekend)
     if is_weekend:
         week = [
+            {"day": "FRI", "num": "11", "text": "Swimming club at 4:00 pm.", "pickup": "Parent A"},
             {
-                "day": "SUN",
-                "num": "22",
+                "day": "SAT",
+                "num": "12",
                 "text": "Morning sports club 10:00–11:30. Open afternoon under sunny skies. **Suggestion:** Visit Kew Gardens for a crisp riverside stroll.",
             },
-            {"day": "MON", "num": "23", "text": "Back to school. Spelling check and PE.", "pickup": "Parent A"},
+            {
+                "day": "SUN",
+                "num": "13",
+                "text": "Family lunch at 1:00 pm. Showers late afternoon. **Suggestion:** Cosy afternoon visit to a nearby indoor museum.",
+            },
+            {"day": "MON", "num": "14", "text": "Back to school. Spelling check and PE.", "pickup": "Parent A"},
         ]
         town = [
             {
@@ -139,23 +149,7 @@ def _sample_edition(is_weekend: bool = False) -> dict:
             {"day": d["day"], "num": d["num"], "text": f"Planned events for {d['weekday']}.", **({"pickup": d["default_pickup"]} if d["default_pickup"] else {})}
             for d in met["week_days"]
         ]
-        town = [
-            {
-                "title": "Botanic Villa and Gardens",
-                "text": "Historic villa and playground. **Open daily, winter hours 10:00–16:00.** Free with your membership.",
-                "where": "Heritage Pass · West Park",
-            },
-            {
-                "title": "Design Family Studio",
-                "text": "Drop-in crafts in the courtyard. **Runs 1 Nov – 3 Jan.**",
-                "where": "Central Museum District",
-            },
-            {
-                "title": "Natural Wildlife Photo Show",
-                "text": "Award-winning animal photography. **Runs 10 Oct – 25 Jun.**",
-                "where": "Natural History Hall",
-            },
-        ]
+        town = []
         school_run = {
             "note": "Mornings: Parent A drops off at 8:30.",
             "rows": [
@@ -200,14 +194,22 @@ def _sample_edition(is_weekend: bool = False) -> dict:
 
 def test_metoffice_script():
     cfg_path = FT_DIR / "config.example.json"
-    met = ft.fetch_metoffice("--today", cfg_path)
-    assert met["file_date"] and len(met["file_date"]) == 10
-    assert met["weather"]["high"] is not None, f"Missing Met Office high: {met['weather']}"
-    assert met["weather"]["at8"] is not None, f"Missing Met Office 8am temp: {met['weather']}"
-    assert len(met["children"]) == 2
-    assert "Year 6" in met["children"][0]["tag"]
-    assert "months" in met["children"][1]["tag"]
-    print(f"  [PASS] fetch_metoffice.js live ({met['file_date']}, high={met['weather']['high']}, 8am={met['weather']['at8']})")
+    met_mon = ft.fetch_metoffice("2026-12-07", cfg_path)
+    assert met_mon["file_date"] == "2026-12-07"
+    assert met_mon["is_weekend"] is False and met_mon["edition_label"] == "Weekly edition"
+    assert met_mon["week_title"] == "The week ahead" and len(met_mon["week_days"]) == 7
+    assert met_mon["next_edition"].startswith("Friday,"), met_mon["next_edition"]
+    assert met_mon["weather"]["high"] is not None, f"Missing Met Office high: {met_mon['weather']}"
+    assert len(met_mon["children"]) == 2
+    assert "Year 6" in met_mon["children"][0]["tag"]
+    assert "months" in met_mon["children"][1]["tag"]
+
+    met_fri = ft.fetch_metoffice("2026-12-11", cfg_path)
+    assert met_fri["is_weekend"] is True and met_fri["edition_label"] == "Weekend edition"
+    assert met_fri["week_title"] == "The weekend ahead"
+    assert [d["day"] for d in met_fri["week_days"]] == ["FRI", "SAT", "SUN", "MON"], met_fri["week_days"]
+    assert met_fri["next_edition"].startswith("Monday,"), met_fri["next_edition"]
+    print(f"  [PASS] fetch_metoffice.js Mon Weekly (7d -> {met_mon['next_edition']}) & Fri Weekend (4d -> {met_fri['next_edition']})")
 
 
 def test_lock_and_clean_audit():
@@ -218,8 +220,8 @@ def test_lock_and_clean_audit():
         sample = _sample_edition(is_wknd)
         if is_wknd:
             sample["coming_up"] = [
-                {"day": "MON", "num": "02", "when": "In 99 days", "text": "Dec birthday"},
-                {"day": "THU", "num": "06", "when": "In 99 days", "text": "Dec playdate"},
+                {"day": "MON", "num": "20", "when": "In 99 days", "text": "Dec birthday"},
+                {"day": "THU", "num": "25", "when": "In 99 days", "text": "Christmas Day"},
             ]
             sample["coming_up_note"] = "Dumped list of events that should be replaced"
             sample["watch"][0]["lead"] = "**Bold Lead:**"
@@ -229,12 +231,16 @@ def test_lock_and_clean_audit():
         assert ed["kids"][1]["tag"] == "22 months"
         assert ed["weather"]["at8"] == met["weather"]["at8"]
         if is_wknd:
-            assert ed["coming_up"][0]["day"] == "WED" and ed["coming_up"][0]["num"] == "2 Dec" and ed["coming_up"][0]["when"] == "In 10 days", ed["coming_up"][0]
-            assert ed["coming_up"][1]["day"] == "SUN" and ed["coming_up"][1]["num"] == "6 Dec" and ed["coming_up"][1]["when"] == "In 14 days", ed["coming_up"][1]
+            assert ed["coming_up"][0]["day"] == "SUN" and ed["coming_up"][0]["num"] == "20" and ed["coming_up"][0]["when"] == "In 9 days", ed["coming_up"][0]
+            assert ed["coming_up"][1]["day"] == "FRI" and ed["coming_up"][1]["num"] == "25" and ed["coming_up"][1]["when"] == "In 14 days", ed["coming_up"][1]
             assert ed["coming_up_note"] == "Birthdays, parties and key dates, next 4 weeks."
             assert "**" not in ed["watch"][0]["lead"]
             assert "<" not in ed["town"][0]["where"] and ">" not in ed["town"][0]["where"]
-            assert ed["week"][1].get("pickup") == "Parent A"
+            assert ed["week"][0].get("pickup") == "Parent A"
+            assert "pickup" not in ed["week"][1] and "pickup" not in ed["week"][2]
+            assert ed["week"][3].get("pickup") == "Parent A"
+        else:
+            assert ed["town"] == [], "Weekly edition must clear Around town"
         issues = ft.audit_edition(ed, met, cfg, memory)
         assert not issues, f"Unexpected issues (weekend={is_wknd}): {issues}"
     print("  [PASS] lock_deterministic_fields (incl. coming_up weekday fixer & angle-bracket/lead cleanup) + clean audit")
@@ -245,8 +251,10 @@ def test_audit_catches_all_violations():
     cfg["audit"]["banned_kid_filler_terms"] = ["piano session"]
     met = _sample_met(is_weekend=True)
     ed = ft.lock_deterministic_fields(_sample_edition(is_weekend=True), met, cfg)
-    # Inject 8 distinct violations
-    ed["week"][0]["text"] = "Morning sports club. Open afternoon."  # missing **Suggestion:**
+    # Inject 9 distinct violations (Friday Weekend edition)
+    ed["week"][1]["text"] = "Morning sports club. Open afternoon."  # missing **Suggestion:** on Sat
+    ed["week"][2]["text"] = "Family lunch at 1:00 pm."  # missing **Suggestion:** on Sun
+    ed["week"][3]["text"] += " **Suggestion:** Visit a museum."  # forbidden Suggestion on Mon
     ed["kids"][1]["text"] += " Routine piano session on Tuesday."  # banned filler
     ed["town"][0]["where"] = "Greenwich"  # missing Heritage Pass
     ed["town"][1]["text"] = "Fun exhibit downtown with a blue plaque outside."  # missing run date + blue plaque
@@ -260,7 +268,7 @@ def test_audit_catches_all_violations():
     }
     issues = ft.audit_edition(ed, met, cfg, memory)
     joined = "\n".join(issues).lower()
-    for expected in ("suggestion", "piano session", "heritage pass", "blue plaque", "missing explicit run dates", "repeats excluded", "citation brackets", "privacy violation"):
+    for expected in ("suggestion", "monday", "piano session", "heritage pass", "blue plaque", "missing explicit run dates", "repeats excluded", "citation brackets", "privacy violation"):
         assert expected in joined, f"Audit failed to catch `{expected}`! Got:\n{joined}"
     print(f"  [PASS] audit_edition caught all {len(issues)} injected violations")
 
@@ -282,11 +290,11 @@ def test_broadsheet_playwright_render_and_mime():
         assert isinstance(info.get("columns"), list) and len(info["columns"]) == 3
 
         body_md = ft.build_email_body(ed)
-        assert "**Around town:**" in body_md
-        raw_mime = gc.build_draft_mime(["a@example.com", "b@example.com"], "The Family Table · Mon 23 Nov", body_md, pdf_p)
+        assert "The full broadsheet edition is attached." in body_md
+        raw_mime = gc.build_draft_mime(["a@example.com", "b@example.com"], "The Family Table · Mon 7 Dec", body_md, pdf_p)
         parsed = email.message_from_bytes(raw_mime)
         subj = str(email.header.make_header(email.header.decode_header(parsed["Subject"])))
-        assert subj == "The Family Table · Mon 23 Nov", f"Decoded subject mismatch: {subj!r}"
+        assert subj == "The Family Table · Mon 7 Dec", f"Decoded subject mismatch: {subj!r}"
         assert "a@example.com" in parsed["To"] and "b@example.com" in parsed["To"]
         types = [part.get_content_type() for part in parsed.walk()]
         assert "text/plain" in types and "text/html" in types and "application/pdf" in types

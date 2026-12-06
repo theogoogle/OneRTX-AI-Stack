@@ -93,25 +93,35 @@ def run_live_research(
             "advanced",
             6,
         ),
-        (
-            "local_events",
-            f"family kids exhibitions events {local_area} {month_year} runs dates tickets",
-            "general",
-            None,
-            "advanced",
-            6,
-        ),
-        (
-            "heritage_events",
-            f'"{membership}" properties castles gardens events winter opening times {membership_region} {month_year} -"blue plaque"',
-            "general",
-            None,
-            "advanced" if is_weekend else "basic",
-            6,
-        ),
     ]
+    if is_weekend:
+        queries.extend([
+            (
+                "local_events",
+                f"family kids exhibitions events {local_area} {month_year} runs dates tickets",
+                "general",
+                None,
+                "advanced",
+                6,
+            ),
+            (
+                "heritage_events",
+                f'"{membership}" properties castles gardens events winter opening times {membership_region} {month_year} -"blue plaque"',
+                "general",
+                None,
+                "advanced",
+                6,
+            ),
+        ])
 
-    out: dict[str, Any] = {"ok": True, "queries": [], "kid_news": [], "local_events": [], "heritage_events": []}
+    out: dict[str, Any] = {
+        "ok": True,
+        "mode": "weekend" if is_weekend else "weekly",
+        "queries": [],
+        "kid_news": [],
+        "local_events": [],
+        "heritage_events": [],
+    }
     for key, q, topic, time_range, depth, count in queries:
         out["queries"].append({"bucket": key, "query": q, "topic": topic, "time_range": time_range, "depth": depth})
         try:

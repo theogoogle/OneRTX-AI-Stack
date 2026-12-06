@@ -57,19 +57,22 @@ DATE_OR_SCHEDULE_RE = re.compile(
 )
 CITATION_BRACKET_RE = re.compile(r"\[\d{1,2}\]")
 
-EDITOR_SYSTEM_PROMPT = """You are the chief editor of a warm, crisp, high-signal 1-page family breakfast broadsheet newspaper in British English.
-You receive 100% live source data (Met Office weather, Google Calendars, full Gmail threads including replies, Memory Sheet exclusions, live web research, and private standing family rules).
+EDITOR_SYSTEM_PROMPT = """You are the chief editor of a warm, crisp, high-signal 1-page family broadsheet newspaper in British English, published twice weekly:
+- **Monday (`Weekly edition`, `is_weekend=false`)**: full-week family & school planner (Mon–Sun), logistics, parent watch list, kid news, and table talk — NO `Around town` outings (`town: []`).
+- **Friday (`Weekend edition`, `is_weekend=true`)** *(also used if run on Sat/Sun)*: weekend guide (Fri–Mon) with weather-matched Saturday/Sunday suggestions and rich `Around town` outing picks — NO `The school run` table (`school_run: null`).
+
+You receive 100% live source data (Met Office weather & multi-day outlook, Google Calendars, full Gmail threads including replies, Memory Sheet exclusions on weekends, live web research, and private standing family rules).
 
 Return ONLY a single valid JSON object (no markdown fences, no commentary before or after) matching this exact schema:
 {
   "file_date": "YYYY-MM-DD",
   "date_long": "Weekday D Month YYYY",
-  "edition_label": "Breakfast edition" | "Weekend edition",
+  "edition_label": "Weekly edition" | "Weekend edition",
   "week_title": "The week ahead" | "The weekend ahead",
-  "lede": "One vivid, warm 1-2 sentence broadsheet lede summarizing today's weather (with 8 am + high), headline plans, and horizon.",
+  "lede": "One vivid, warm 1-2 sentence broadsheet lede summarizing the weather outlook (with today's 8 am + high), headline family/school plans, and horizon.",
   "weather": { "high": "...", "summary": "...", "at8": "...", "rain": "...", "sunrise": "...", "sunset": "...", "tomorrow": "..." },
   "week": [
-    { "day": "MON", "num": "23", "text": "Concise factual events for that day; use **bold** sparingly for emphasis.", "pickup": "optional weekday pickup string (omit on weekends)" }
+    { "day": "MON", "num": "7", "text": "Concise factual events for that day; use **bold** sparingly for emphasis.", "pickup": "optional weekday pickup string (omit on SAT/SUN)" }
   ],
   "school_desk": [
     { "title": "Short crisp headline", "text": "2-3 concrete sentences synthesized from actual school/nursery emails (tests, homework, trips, teacher notes, dates)." }
@@ -86,30 +89,30 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary before
   },
   "coming_up_note": "Birthdays, parties and key dates, next 4 weeks.",
   "coming_up": [
-    { "day": "SAT", "num": "28", "when": "In 6 days", "text": "Short high-signal event from the 28-day calendar/emails (use exact weekday and date_short from the calendar data — never guess weekdays!)." }
+    { "day": "SAT", "num": "12", "when": "In 5 days", "text": "Short high-signal event from the 28-day calendar/emails (use exact weekday and date_short from the calendar data — never guess weekdays!)." }
   ],
   "talk": [
-    "Playful, curious table-talk question 1 (tied to today's kid news, school topics, or child interests).",
+    "Playful, curious table-talk question 1 (tied to this edition's kid news, school topics, or child interests).",
     "Question 2.",
     "Question 3."
   ],
   "news": [
-    { "title": "Crisp upbeat headline", "text": "2 clear, engaging kid-friendly sentences strictly grounded in the live kid_news research.", "source": "Publication / institution name" }
+    { "title": "Crisp upbeat headline", "text": "2-3 clear, engaging kid-friendly sentences strictly grounded in the live kid_news research.", "source": "Publication / institution name" }
   ],
   "town": [
     { "title": "Venue / Event name", "text": "2-3 lively sentences tailored to the children's ages. MUST state exact run dates or verified seasonal opening schedule from live research (never invent opening days; if exact winter hours weren't in search snippets, note seasonal winter schedule & free entry with membership).", "where": "Venue · Neighbourhood / Postcode (for membership property, write the exact membership name with NO angle brackets, e.g. 'Heritage Pass · Historic District')" }
   ],
-  "next_edition": "TomorrowWeekday, 8:00 am"
+  "next_edition": "Friday, 7:45 am"
 }
 
 NON-NEGOTIABLE EDITORIAL RULES:
 1. ZERO HALLUCINATIONS: Every date, time, test topic, teacher note, party, invoice, news story, and outing run-date MUST come strictly from the provided live data or standing family rules. Never fabricate facts, opening hours, or dates.
 2. THREAD REPLY CHECK FOR INVOICES: Read EVERY message in each Gmail thread. If a parent already replied confirming payment ("paid", "settled", "well received", etc.), DO NOT flag that bill as unpaid (you may briefly note next month's upcoming due date if on the calendar).
 3. PRIVACY: Strictly obey ALL privacy rules in family.md. NEVER output email addresses, phone numbers, home street addresses, IBANs/bank sort codes, job-interview/recruiting/work-party items, secret gifts/surprises, or private medical labels.
-4. WEEKDAY vs WEEKEND:
-   - Monday–Friday (is_weekend=false): week_title = "The week ahead", `week` has ALL 7 days from metoffice.week_days (with `pickup` on weekdays), `school_run` has the 5 upcoming weekday rows, `town` has 3 picks.
-   - Saturday–Sunday (is_weekend=true): week_title = "The weekend ahead", `week` covers ONLY the days in metoffice.week_days (3 days Sat/Sun/Mon on Saturday; 2 days Sun/Mon on Sunday), `school_run` MUST be null, `town` has 4 picks. Include `pickup` on Monday (from `default_pickup`). ONLY add bold `**Suggestion:** ` to open Saturday or Sunday slots matched to that day's Met Office weather — NEVER add `**Suggestion:**` to Monday (Monday is a school & nursery weekday!).
-5. AROUND TOWN STRICT RULES:
+4. WEEKLY (MONDAY) vs WEEKEND (FRIDAY):
+   - **Weekly edition (`is_weekend=false`, Monday):** `edition_label` = `"Weekly edition"`, `week_title` = `"The week ahead"`, `week` has ALL 7 days (`Mon–Sun`) from `metoffice.week_days` (with `pickup` on weekdays Mon–Fri, omitted on Sat/Sun), `school_run` has the 5 weekday rows (`Mon–Fri`, unless school holidays), `school_desk` gives 2–3 crisp weekly school/nursery briefs, `news` has **3** engaging kid-friendly stories, and **`town` MUST be `[]` (empty array)** — outings belong strictly in Friday's Weekend edition.
+   - **Weekend edition (`is_weekend=true`, Friday/Sat/Sun):** `edition_label` = `"Weekend edition"`, `week_title` = `"The weekend ahead"`, `week` covers ONLY the days in `metoffice.week_days` (`Fri/Sat/Sun/Mon` on Friday; `Sat/Sun/Mon` on Saturday; `Sun/Mon` on Sunday), `school_run` MUST be `null`, and `town` has **4** rich outing picks. Include `pickup` on Friday and Monday (from `default_pickup`), never on Saturday/Sunday. ONLY add bold `**Suggestion:** ` to open **Saturday or Sunday** slots matched to Met Office's live `weather.weekend_detail` / `weather.outlook_days` — NEVER add `**Suggestion:**` to Friday or Monday!
+5. AROUND TOWN STRICT RULES (Weekend edition ONLY — `town` must be `[]` on Weekly editions):
    - Include at least ONE {membership_name} property (`where` starting literally with `"{membership_name} · "` — NO `<` or `>` angle brackets! — and noting free entry with membership / booking if required).
    - NEVER suggest banned outings (e.g. London blue plaques).
    - NEVER repeat any venue listed in Memory Sheet `excluded_permanent` (Attended/Skip) or `excluded_recent_14d`.
@@ -628,6 +631,9 @@ def lock_deterministic_fields(ed: dict[str, Any], met: dict[str, Any], cfg: dict
 
     if met.get("is_weekend"):
         ed["school_run"] = None
+    else:
+        # Weekly (Monday) edition omits Around town so outings stay dedicated to Friday's Weekend edition
+        ed["town"] = []
 
     # Exact child tags from DOB calculation
     tag_by_name = {c["name"].lower(): c["tag"] for c in (met.get("children") or []) if c.get("name")}
@@ -644,7 +650,7 @@ def lock_deterministic_fields(ed: dict[str, Any], met: dict[str, Any], cfg: dict
             if isinstance(dst, dict):
                 dst["day"] = src["day"]
                 dst["num"] = src["num"]
-                if met.get("is_weekend") and src["day"] in ("SAT", "SUN"):
+                if src["day"] in ("SAT", "SUN"):
                     dst.pop("pickup", None)
                 elif not dst.get("pickup") and src.get("default_pickup"):
                     dst["pickup"] = src["default_pickup"]
@@ -738,12 +744,16 @@ def audit_edition(
         wknd_texts = " ".join(str(d.get("text") or "") for d in (week or []) if isinstance(d, dict) and d.get("day") in ("SAT", "SUN"))
         if "**Suggestion:**" not in wknd_texts and "**suggestion:**" not in wknd_texts.lower():
             issues.append("Weekend edition must include at least one bold `**Suggestion:**` for a free Saturday/Sunday slot matched to the weather.")
+        mon_texts = " ".join(str(d.get("text") or "") for d in (week or []) if isinstance(d, dict) and d.get("day") == "MON")
+        if "**suggestion:**" in mon_texts.lower():
+            issues.append("Do NOT add `**Suggestion:**` to Monday (Monday is a school & nursery weekday).")
     else:
         sr = ed.get("school_run")
         if not isinstance(sr, dict) or not (sr.get("rows") or []):
-            issues.append("Weekday edition must include a non-empty `school_run.rows` table (unless school holidays).")
+            issues.append("Weekly edition must include a non-empty `school_run.rows` table (unless school holidays).")
 
-    for sec in ("school_desk", "kids", "watch", "talk", "news", "town"):
+    required_secs = ("kids", "watch", "talk", "news", "town") if is_weekend else ("school_desk", "kids", "watch", "talk", "news")
+    for sec in required_secs:
         val = ed.get(sec)
         if not isinstance(val, list) or not val:
             issues.append(f"Section `{sec}` is missing or empty.")
@@ -756,43 +766,46 @@ def audit_edition(
         if term in kids_blob:
             issues.append(f"Kid desk contains banned routine filler `{term}`.")
 
-    # Around town checks
+    # Around town checks (Weekend edition only; Weekly edition keeps town=[])
     town = ed.get("town") or []
-    expected_town = 4 if is_weekend else 3
-    if isinstance(town, list) and len(town) < expected_town:
-        issues.append(f"`town` should have {expected_town} picks (got {len(town)}).")
+    if is_weekend:
+        expected_town = 4
+        if isinstance(town, list) and len(town) < expected_town:
+            issues.append(f"`town` should have {expected_town} picks on Weekend editions (got {len(town)}).")
 
-    res_cfg = cfg.get("research") or {}
-    membership = (res_cfg.get("membership_name") or "Heritage Pass").strip()
-    banned_outings = [b.lower() for b in (res_cfg.get("banned_outing_terms") or ["blue plaque", "blue plaques"])]
-    has_membership = False
-    excluded_titles = [
-        x.get("title", "")
-        for x in (memory.get("excluded_permanent") or []) + (memory.get("excluded_recent_14d") or [])
-        if x.get("title")
-    ]
+        res_cfg = cfg.get("research") or {}
+        membership = (res_cfg.get("membership_name") or "Heritage Pass").strip()
+        banned_outings = [b.lower() for b in (res_cfg.get("banned_outing_terms") or ["blue plaque", "blue plaques"])]
+        has_membership = False
+        excluded_titles = [
+            x.get("title", "")
+            for x in (memory.get("excluded_permanent") or []) + (memory.get("excluded_recent_14d") or [])
+            if x.get("title")
+        ]
 
-    for idx, item in enumerate(town if isinstance(town, list) else [], 1):
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title") or "")
-        text = str(item.get("text") or "")
-        where = str(item.get("where") or "")
-        if membership.lower() in where.lower():
-            has_membership = True
-        combined_lc = f"{title} {text} {where}".lower()
-        for b in banned_outings:
-            if b in combined_lc:
-                issues.append(f"`town[{idx}]` ({title}) contains banned outing term `{b}`.")
-        if not DATE_OR_SCHEDULE_RE.search(text):
-            issues.append(f"`town[{idx}]` ({title}) is missing explicit run dates or seasonal opening schedule in `text`.")
-        for ex in excluded_titles:
-            if _venues_clash(title, ex):
-                issues.append(f"`town[{idx}]` ({title}) repeats excluded/recent Memory Sheet venue `{ex}`.")
-                break
+        for idx, item in enumerate(town if isinstance(town, list) else [], 1):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "")
+            text = str(item.get("text") or "")
+            where = str(item.get("where") or "")
+            if membership.lower() in where.lower():
+                has_membership = True
+            combined_lc = f"{title} {text} {where}".lower()
+            for b in banned_outings:
+                if b in combined_lc:
+                    issues.append(f"`town[{idx}]` ({title}) contains banned outing term `{b}`.")
+            if not DATE_OR_SCHEDULE_RE.search(text):
+                issues.append(f"`town[{idx}]` ({title}) is missing explicit run dates or seasonal opening schedule in `text`.")
+            for ex in excluded_titles:
+                if _venues_clash(title, ex):
+                    issues.append(f"`town[{idx}]` ({title}) repeats excluded/recent Memory Sheet venue `{ex}`.")
+                    break
 
-    if membership and not has_membership:
-        issues.append(f"`town` must include at least one `{membership}` property (with `where` starting `{membership} · `).")
+        if membership and not has_membership:
+            issues.append(f"`town` must include at least one `{membership}` property (with `where` starting `{membership} · `).")
+    elif isinstance(town, list) and town:
+        issues.append("Weekly edition must set `town` to `[]` (Around town outings belong strictly in Friday's Weekend edition).")
 
     # Citation bracket leak check & privacy scanner across full rendered content
     prose_blob = json.dumps(
@@ -845,24 +858,33 @@ def _build_author_user_prompt(
     web_res: dict[str, Any],
     extra_instructions: str = "",
 ) -> str:
+    is_weekend = bool(met.get("is_weekend"))
     parts = [
         "=== 1. EXACT DATES, CHILD AGE TAGS & MET OFFICE WEATHER (DO NOT ALTER NUMBERS) ===",
         json.dumps(met, ensure_ascii=False, indent=2),
         "\n=== 2. STANDING FAMILY RULES ===",
         family_md.strip(),
     ]
-    if ideas_md.strip():
-        parts.extend(["\n=== 2B. EVERGREEN IDEAS BANK (Mon-Thu reference, still verify/state dates or seasonal hours) ===", ideas_md.strip()])
+    if is_weekend and ideas_md.strip():
+        parts.extend(["\n=== 2B. EVERGREEN IDEAS BANK (Optional reference — still verify/state dates or seasonal hours) ===", ideas_md.strip()])
     parts.extend([
         "\n=== 3. LIVE GOOGLE CALENDARS (7-day full detail + 28-day horizon) ===",
         json.dumps(calendars, ensure_ascii=False, indent=1),
         "\n=== 4. LIVE GMAIL THREADS (Full plain-text bodies + replies — check replies before flagging invoices unpaid!) ===",
         json.dumps(gmail, ensure_ascii=False, indent=1),
-        "\n=== 5. MEMORY SHEET EXCLUSIONS (NEVER suggest any venue below!) ===",
-        json.dumps(memory, ensure_ascii=False, indent=1),
-        "\n=== 6. LIVE WEB RESEARCH (Kid news, local family events with dates, membership heritage outings) ===",
-        json.dumps(web_res, ensure_ascii=False, indent=1),
     ])
+    if is_weekend:
+        parts.extend([
+            "\n=== 5. MEMORY SHEET EXCLUSIONS (NEVER suggest any venue below!) ===",
+            json.dumps(memory, ensure_ascii=False, indent=1),
+            "\n=== 6. LIVE WEB RESEARCH (Kid news, local family events with dates, membership heritage outings) ===",
+            json.dumps(web_res, ensure_ascii=False, indent=1),
+        ])
+    else:
+        parts.extend([
+            "\n=== 5. LIVE WEB RESEARCH (Kid-friendly news ONLY — set `town` to `[]` for Monday's Weekly edition!) ===",
+            json.dumps(web_res, ensure_ascii=False, indent=1),
+        ])
     if extra_instructions.strip():
         parts.extend(["\n=== 7. EXTRA USER REQUEST FOR THIS EDITION ===", extra_instructions.strip()])
     parts.append("\nNow produce the complete, valid JSON object for this edition.")
@@ -914,9 +936,17 @@ def run_pipeline(
         cw = met["calendar_window"]
         calendars = gc.fetch_calendars(creds, cfg, cw["start"], cw["week_end"], cw["end"])
         gmail = gc.fetch_gmail_bundles(creds, cfg)
-        memory = gc.read_memory_sheet(creds, cfg, met["file_date"])
+        if met.get("is_weekend"):
+            memory = gc.read_memory_sheet(creds, cfg, met["file_date"])
+        else:
+            memory = {"excluded_permanent": [], "excluded_recent_14d": [], "skipped": "weekly_edition_no_town"}
 
-        _emit_progress(progress_cb, "🔍 Researching live kid news, local events & heritage picks…")
+        _emit_progress(
+            progress_cb,
+            "🔍 Researching live kid news, local events & heritage picks…"
+            if met.get("is_weekend")
+            else "🔍 Researching live kid-friendly news for the Weekly edition…",
+        )
         web_res = research.run_live_research(
             cfg,
             met["file_date"],
@@ -927,7 +957,7 @@ def run_pipeline(
         fam_p = secrets_dir / "family.md"
         family_md = fam_p.read_text(encoding="utf-8") if fam_p.is_file() else ""
         ideas_p = secrets_dir / "ideas.md"
-        ideas_md = ideas_p.read_text(encoding="utf-8") if (ideas_p.is_file() and met.get("dow_idx") in (1, 2, 3, 4)) else ""
+        ideas_md = ideas_p.read_text(encoding="utf-8") if (ideas_p.is_file() and bool(met.get("is_weekend"))) else ""
 
         if snapshot_out:
             Path(snapshot_out).parent.mkdir(parents=True, exist_ok=True)
@@ -995,14 +1025,15 @@ def run_pipeline(
     edition_path = editions_dir / f"edition-{file_date}.json"
     edition_path.write_text(json.dumps(ed, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Decide if this run should also render a crisp white-background A4 print copy
+    # Always render crisp white-background A4 print copy when printing is configured so previews match the printed sheet
     want_print_initial, print_reason_initial, _ = _should_auto_print(cfg, file_date, datetime.now(), print_mode)
+    render_print_copy = want_print_initial or bool((cfg.get("print") or {}).get("enabled"))
     print_bg = str((cfg.get("print") or {}).get("background") or "white")
 
     # Render PDF + PNG (+ optional A4 print PNG)
     _emit_progress(progress_cb, "📰 Rendering 1-page broadsheet PDF & preview PNG…")
     render_info = render_broadsheet(
-        edition_path, out_dir, cfg_file, print_a4=want_print_initial, print_bg=print_bg
+        edition_path, out_dir, cfg_file, print_a4=render_print_copy, print_bg=print_bg
     )
 
     # Gemma 4 Vision QA + optional 1-turn balance polish
@@ -1041,7 +1072,7 @@ def run_pipeline(
                 shutil.copy2(edition_path, bak_json)
                 edition_path.write_text(json.dumps(ed_pol, ensure_ascii=False, indent=2), encoding="utf-8")
                 render_v2 = render_broadsheet(
-                    edition_path, out_dir, cfg_file, print_a4=want_print_initial, print_bg=print_bg
+                    edition_path, out_dir, cfg_file, print_a4=render_print_copy, print_bg=print_bg
                 )
                 old_spread = int(render_info.get("spread") or 9999)
                 new_spread = int(render_v2.get("spread") or 9999)
@@ -1053,7 +1084,7 @@ def run_pipeline(
                 else:
                     shutil.copy2(bak_json, edition_path)
                     render_info = render_broadsheet(
-                        edition_path, out_dir, cfg_file, print_a4=want_print_initial, print_bg=print_bg
+                        edition_path, out_dir, cfg_file, print_a4=render_print_copy, print_bg=print_bg
                     )
                     bak_json.unlink(missing_ok=True)
         except Exception as e:
@@ -1068,7 +1099,7 @@ def run_pipeline(
     memory_result: dict[str, Any] = {"skipped": True}
     draft_result: dict[str, Any] = {"skipped": True}
     if creds is not None:
-        if update_memory:
+        if update_memory and (ed.get("town") or []):
             _emit_progress(progress_cb, "📝 Updating Google Sheets Memory Tracker…")
             try:
                 memory_result = gc.append_memory_suggestions(creds, cfg, ed.get("town") or [], file_date)

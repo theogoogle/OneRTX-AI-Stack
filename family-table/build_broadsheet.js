@@ -127,10 +127,14 @@ window.__ftDone = document.fonts.ready.then(function () {
   var floats = [].slice.call(document.querySelectorAll('main.cols .float'));
   var used = function (c) { return c.lastElementChild ? c.lastElementChild.getBoundingClientRect().bottom - c.getBoundingClientRect().top : 0; };
   function balance() {
+    var measured = floats.map(function (f, idx) {
+      return { el: f, h: f.getBoundingClientRect().height || 0, idx: idx };
+    });
     floats.forEach(function (f) { f.remove(); });
-    floats.forEach(function (f) {
+    measured.sort(function (a, b) { return (b.h - a.h) || (a.idx - b.idx); });
+    measured.forEach(function (item) {
       var target = cols.reduce(function (a, c) { return used(c) < used(a) ? c : a; });
-      target.appendChild(f);
+      target.appendChild(item.el);
     });
   }
   ${fitScript || `

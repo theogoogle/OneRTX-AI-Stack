@@ -4,7 +4,11 @@
   "weather_source_label": "Met Office · London",
   "met_office_geohash": "gcpvj0duq",
   "timezone": "Europe/London",
-  "next_edition_time": "8:00 am",
+  "schedule_days": [
+    "Monday",
+    "Friday"
+  ],
+  "next_edition_time": "7:45 am",
   "output_dir": "%USERPROFILE%\\Documents\\The-Family-Table",
   "footer_readers": "Made for the family",
   "recipients": [

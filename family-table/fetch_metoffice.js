@@ -225,7 +225,13 @@ function parseSunTimes(html, iso) {
   const childrenTags = computeChildTags(targetIso, cfg.children);
   const pickups = cfg.default_pickups || {};
 
-  const daySpan = targetInfo.isWeekend ? (targetInfo.dowIdx === 6 ? 3 : 2) : 7;
+  // Twice-weekly cadence: Monday-Thursday -> Weekly edition (Mon-Sun 7d, no Around Town);
+  // Friday/Saturday/Sunday -> Weekend edition (Fri-Mon 4d / Sat-Mon 3d / Sun-Mon 2d, full Around Town).
+  const isWeekendEdition = targetInfo.dowIdx === 5 || targetInfo.dowIdx === 6 || targetInfo.dowIdx === 0;
+  const daySpan = isWeekendEdition
+    ? (targetInfo.dowIdx === 5 ? 4 : (targetInfo.dowIdx === 6 ? 3 : 2))
+    : 7;
+
   const weekDays = Array.from({ length: daySpan }, (_, i) => {
     const dIso = addDaysISO(targetIso, i);
     const info = formatDateInfo(dIso);
@@ -238,12 +244,75 @@ function parseSunTimes(html, iso) {
     };
   });
 
+  // Compute next scheduled edition label from cfg.schedule_days (default: Monday & Friday)
+  const dayNameToIdx = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
+  const idxToDayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const schedList = Array.isArray(cfg.schedule_days) && cfg.schedule_days.length
+    ? cfg.schedule_days
+    : ['Monday', 'Friday'];
+  const schedSet = new Set(
+    schedList.map(d => dayNameToIdx[String(d || '').trim().toLowerCase()]).filter(n => n !== undefined)
+  );
+  let nextEditionDay = nextInfo.dowLong;
+  if (schedSet.size > 0) {
+    for (let offset = 1; offset <= 7; offset++) {
+      const cand = (targetInfo.dowIdx + offset) % 7;
+      if (schedSet.has(cand)) {
+        nextEditionDay = idxToDayName[cand];
+        break;
+      }
+    }
+  }
+
   const html = await fetchHtml(metUrl);
   const snap = parseSnapshot(html, targetIso) || {};
   const hourly = parseHourly(html, targetIso);
   const sun = parseSunTimes(html, targetIso);
   const nextSnap = parseSnapshot(html, nextIso);
   const nextHourly = parseHourly(html, nextIso);
+
+  // Collect multi-day Met Office outlook (next 4 days) for weekly & weekend weather context
+  const outlookDays = [];
+  for (let offset = 1; offset <= 4; offset++) {
+    const oIso = addDaysISO(targetIso, offset);
+    const oInfo = formatDateInfo(oIso);
+    const oSnap = parseSnapshot(html, oIso);
+    const oHourly = parseHourly(html, oIso);
+    if (oSnap && oSnap.high) {
+      outlookDays.push({
+        date: oIso,
+        weekday: oInfo.dowLong,
+        day_short: oInfo.dowShort,
+        high: oSnap.high,
+        summary: oSnap.summary,
+        at8: oHourly.at8 || oHourly.dailyMin,
+        rain: oSnap.rain || 'under 5%'
+      });
+    }
+  }
+
+  const shortOutlook = (o) => {
+    const s = (o.summary || '').toLowerCase();
+    const tag = /heavy rain|showers|rain|drizzle/.test(s)
+      ? 'rain'
+      : (/sun|clear/.test(s) ? 'dry' : (o.summary ? o.summary.split(/\s+/).slice(0, 2).join(' ').toLowerCase() : ''));
+    return tag ? `${o.day_short} ${o.high} ${tag}` : `${o.day_short} ${o.high}`;
+  };
+
+  let tomorrowLine = nextSnap && nextSnap.high
+    ? `${nextInfo.dowLong}: ${nextSnap.high}${nextSnap.summary ? ' · ' + nextSnap.summary : ''}`
+    : '';
+  if (targetInfo.dowIdx === 5 && outlookDays.length >= 2) {
+    // Friday Weekend edition: show both Saturday and Sunday at a glance
+    const sat = outlookDays[0];
+    const sunD = outlookDays[1];
+    tomorrowLine = `${sat.day_short} ${sat.high} ${sat.summary || ''} · ${sunD.day_short} ${sunD.high} ${sunD.summary || ''}`.replace(/\s+·/g, ' ·').trim();
+  } else if (!isWeekendEdition && outlookDays.length >= 2) {
+    // Weekly edition: compact upcoming weekday outlook
+    tomorrowLine = outlookDays.slice(0, 4).map(shortOutlook).join(' · ');
+  }
+
+  const weekendDetail = outlookDays.filter(o => o.weekday === 'Saturday' || o.weekday === 'Sunday');
 
   const weather = {
     high: snap.high,
@@ -253,9 +322,7 @@ function parseSunTimes(html, iso) {
     rain: snap.rain || 'under 5%',
     sunrise: sun.sunrise,
     sunset: sun.sunset,
-    tomorrow: nextSnap && nextSnap.high
-      ? `${nextInfo.dowLong}: ${nextSnap.high}${nextSnap.summary ? ' · ' + nextSnap.summary : ''}`
-      : '',
+    tomorrow: tomorrowLine,
     next_day_detail: nextSnap ? {
       date: nextIso,
       weekday: nextInfo.dowLong,
@@ -264,6 +331,8 @@ function parseSunTimes(html, iso) {
       at8: nextHourly.at8 || nextHourly.dailyMin,
       rain: nextSnap.rain || 'under 5%'
     } : null,
+    outlook_days: outlookDays,
+    weekend_detail: weekendDetail,
     source: cfg.weather_source_label || 'Met Office · London'
   };
 
@@ -272,10 +341,11 @@ function parseSunTimes(html, iso) {
     date_long: targetInfo.dateLong,
     subject_date: targetInfo.subjectDate,
     dow_idx: targetInfo.dowIdx,
-    is_weekend: targetInfo.isWeekend,
-    edition_label: targetInfo.isWeekend ? 'Weekend edition' : 'Breakfast edition',
-    week_title: targetInfo.isWeekend ? 'The weekend ahead' : 'The week ahead',
-    next_edition: `${nextInfo.dowLong}, ${cfg.next_edition_time || '8:00 am'}`,
+    is_weekend: isWeekendEdition,
+    edition_type: isWeekendEdition ? 'weekend' : 'weekly',
+    edition_label: isWeekendEdition ? 'Weekend edition' : 'Weekly edition',
+    week_title: isWeekendEdition ? 'The weekend ahead' : 'The week ahead',
+    next_edition: `${nextEditionDay}, ${cfg.next_edition_time || '7:45 am'}`,
     children: childrenTags,
     calendar_window: {
       start: `${targetIso}T00:00:00Z`,
