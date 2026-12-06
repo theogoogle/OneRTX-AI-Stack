@@ -74,8 +74,14 @@ const w = ed.weather || {};
 const wxSrc = w.source || cfg.weather_source_label || 'Met Office · London';
 const weather = `<div class="wx"><div class="t">${esc(w.high)}</div><div class="d"><b>${esc(w.summary)}</b><br>8 am: ${esc(w.at8)} · Rain ${esc(w.rain)}<br>Sunrise ${esc(w.sunrise)} · Sunset ${esc(w.sunset)}${w.tomorrow ? `<br><span style="color:var(--muted)">${esc(w.tomorrow)}</span>` : ''}<div class="src" style="margin-top:2px">${esc(wxSrc)}</div></div></div>`;
 
-const week = (ed.week || []).map(d =>
-  `<div class="day"><div class="k"><span>${esc(d.day)}</span><span>${esc(d.num)}</span></div><div>${rich(d.text)}${d.pickup ? ` <span class="tag">Pick-ups: ${esc(d.pickup)}</span>` : ''}</div></div>`).join('');
+const week = (ed.week || []).map(d => {
+  const amHtml = d.at8
+    ? (d.at8_rain
+      ? `<span class="am wet">8am ${esc(d.at8)}<br>${esc(d.at8_rain)}</span>`
+      : `<span class="am">8am ${esc(d.at8)}</span>`)
+    : '';
+  return `<div class="day"><div class="k"><span>${esc(d.day)}</span><span>${esc(d.num)}</span>${amHtml}</div><div>${rich(d.text)}${d.pickup ? ` <span class="tag">Pick-ups: ${esc(d.pickup)}</span>` : ''}</div></div>`;
+}).join('');
 
 const kids = (ed.kids || []).map(k =>
   `<div class="kid"><div class="who"><b>${esc(k.name)}</b><span class="tag">${esc(k.tag)}</span></div>${rich(k.text)}</div>`).join('');
@@ -113,7 +119,7 @@ ul.watch li{padding:0 0 5px 13px;margin-bottom:5px}
 function buildHtml(extraCss, fitScript) {
   return `<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><title>${esc(mastTitle)} · ${esc(ed.date_long)}</title><style>${fonts}\n${css}\n${extraCss || ''}</style></head><body>
 <div class="topbar"></div>
-<header class="mast"><div class="l">${esc(ed.edition_label || 'Breakfast edition')}</div><h1>${esc(mastTitle)}</h1><div class="r">${esc(locLabel)}</div></header>
+<header class="mast"><div class="l">${esc(ed.edition_label || 'Breakfast edition')}</div><h1${mastTitle.length > 18 ? ' class="long"' : ''}>${esc(mastTitle)}</h1><div class="r">${esc(locLabel)}</div></header>
 <div class="lede"><div><div class="date">${esc(ed.date_long)}</div><p>${rich(ed.lede)}</p></div><div class="vr"></div>${weather}</div>
 <main class="cols">
 <div>${section(weekTitle, week)}${section(ed.school_desk_title || 'School desk', items(ed.school_desk))}</div><div class="vr"></div>

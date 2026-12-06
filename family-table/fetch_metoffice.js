@@ -149,23 +149,43 @@ function parseSnapshot(html, iso) {
 function parseHourly(html, iso) {
   const tableRegex = new RegExp(`<table class="[^"]*forecast-table hourly-table[^"]*" data-date="${iso}">([\\s\\S]*?)<\\/table>`, 'i');
   const m = html.match(tableRegex);
-  if (!m) return { at8: null, dailyMin: null };
+  if (!m) return { at8: null, dailyMin: null, at8RainPct: null, at8Rain: null, at8Label: null };
   const tableHtml = m[1];
   const timeRowMatch = tableHtml.match(/<tr class="step-time[^>]*>([\s\S]*?)<\/tr>/i);
   const tempRowMatch = tableHtml.match(/<tr class="[^"]*weather-temperature-row[^"]*"[^>]*>([\s\S]*?)<\/tr>/i);
-  if (!timeRowMatch || !tempRowMatch) return { at8: null, dailyMin: null };
+  const popRowMatch = tableHtml.match(/<tr class="[^"]*precipitation-chance-row[^"]*"[^>]*>([\s\S]*?)<\/tr>/i);
+  if (!timeRowMatch || !tempRowMatch) return { at8: null, dailyMin: null, at8RainPct: null, at8Rain: null, at8Label: null };
 
-  const times = [...timeRowMatch[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)]
-    .map(x => x[1].replace(/<[^>]+>/g, '').trim());
-  const temps = [...tempRowMatch[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)]
-    .map(x => x[1].replace(/<[^>]+>/g, '').trim());
+  const extractCells = row => [...row[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)]
+    .map(x => x[1].replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/\s+/g, ' ').trim());
+
+  const times = extractCells(timeRowMatch);
+  const temps = extractCells(tempRowMatch);
+  const pops = popRowMatch ? extractCells(popRowMatch) : [];
 
   const idx8 = times.indexOf('8am');
   let at8 = idx8 !== -1 && temps[idx8] ? temps[idx8] : null;
+  let popRaw = idx8 !== -1 && pops[idx8] ? pops[idx8] : null;
   const numericTemps = temps.map(t => parseInt(t, 10)).filter(n => !Number.isNaN(n));
   const dailyMin = numericTemps.length ? `${Math.min(...numericTemps)}°` : null;
-  if (!at8 && temps.length) at8 = temps[0];
-  return { at8, dailyMin };
+  if (!at8 && temps.length) {
+    at8 = temps[0];
+    if (!popRaw && pops.length) popRaw = pops[0];
+  }
+
+  let at8RainPct = null;
+  if (popRaw) {
+    if (popRaw.startsWith('<')) {
+      at8RainPct = 0;
+    } else {
+      const pm = popRaw.match(/(\d+)/);
+      if (pm) at8RainPct = parseInt(pm[1], 10);
+    }
+  }
+  // Rain is relevant for school-run prep at >= 30% chance; otherwise show temperature only
+  const at8Rain = at8RainPct !== null && at8RainPct >= 30 ? `${at8RainPct}% rain` : null;
+  const at8Label = at8 ? (at8Rain ? `${at8} · ${at8Rain}` : at8) : null;
+  return { at8, dailyMin, at8RainPct, at8Rain, at8Label };
 }
 
 function parseSunTimes(html, iso) {
@@ -265,13 +285,26 @@ function parseSunTimes(html, iso) {
   }
 
   const html = await fetchHtml(metUrl);
+
+  // Enrich every day in weekDays with live Met Office 8 am temp + rain (if >= 30%) & daily high
+  for (const wd of weekDays) {
+    const dSnap = parseSnapshot(html, wd.iso) || {};
+    const dHourly = parseHourly(html, wd.iso);
+    wd.high = dSnap.high || null;
+    wd.summary = dSnap.summary || null;
+    wd.at8 = dHourly.at8 || dHourly.dailyMin || null;
+    wd.at8_rain_pct = dHourly.at8RainPct;
+    wd.at8_rain = dHourly.at8Rain;
+    wd.at8_label = dHourly.at8Label;
+  }
+
   const snap = parseSnapshot(html, targetIso) || {};
   const hourly = parseHourly(html, targetIso);
   const sun = parseSunTimes(html, targetIso);
   const nextSnap = parseSnapshot(html, nextIso);
   const nextHourly = parseHourly(html, nextIso);
 
-  // Collect multi-day Met Office outlook (next 4 days) for weekly & weekend weather context
+  // Collect multi-day Met Office outlook (next 4 days) with 8 am temp & rain for weekly & weekend context
   const outlookDays = [];
   for (let offset = 1; offset <= 4; offset++) {
     const oIso = addDaysISO(targetIso, offset);
@@ -286,30 +319,34 @@ function parseSunTimes(html, iso) {
         high: oSnap.high,
         summary: oSnap.summary,
         at8: oHourly.at8 || oHourly.dailyMin,
+        at8_rain_pct: oHourly.at8RainPct,
+        at8_rain: oHourly.at8Rain,
+        at8_label: oHourly.at8Label,
         rain: oSnap.rain || 'under 5%'
       });
     }
   }
 
-  const shortOutlook = (o) => {
-    const s = (o.summary || '').toLowerCase();
-    const tag = /heavy rain|showers|rain|drizzle/.test(s)
-      ? 'rain'
-      : (/sun|clear/.test(s) ? 'dry' : (o.summary ? o.summary.split(/\s+/).slice(0, 2).join(' ').toLowerCase() : ''));
-    return tag ? `${o.day_short} ${o.high} ${tag}` : `${o.day_short} ${o.high}`;
+  const fmt8amOutlook = (o) => {
+    const t = o.at8 || o.high || '';
+    return o.at8_rain ? `${o.day_short} ${t} (${o.at8_rain})` : `${o.day_short} ${t}`;
+  };
+
+  const fmtWeekendDay = (o) => {
+    const t8 = o.at8 ? (o.at8_rain ? `8am ${o.at8}, ${o.at8_rain}` : `8am ${o.at8}`) : '';
+    const cond = o.summary ? ` ${o.summary}` : '';
+    return t8 ? `${o.day_short} ${o.high}${cond} (${t8})` : `${o.day_short} ${o.high}${cond}`;
   };
 
   let tomorrowLine = nextSnap && nextSnap.high
     ? `${nextInfo.dowLong}: ${nextSnap.high}${nextSnap.summary ? ' · ' + nextSnap.summary : ''}`
     : '';
   if (targetInfo.dowIdx === 5 && outlookDays.length >= 2) {
-    // Friday Weekend edition: show both Saturday and Sunday at a glance
-    const sat = outlookDays[0];
-    const sunD = outlookDays[1];
-    tomorrowLine = `${sat.day_short} ${sat.high} ${sat.summary || ''} · ${sunD.day_short} ${sunD.high} ${sunD.summary || ''}`.replace(/\s+·/g, ' ·').trim();
+    // Friday Weekend edition: show Saturday and Sunday highs + 8 am morning forecast
+    tomorrowLine = `${fmtWeekendDay(outlookDays[0])} · ${fmtWeekendDay(outlookDays[1])}`;
   } else if (!isWeekendEdition && outlookDays.length >= 2) {
-    // Weekly edition: compact upcoming weekday outlook
-    tomorrowLine = outlookDays.slice(0, 4).map(shortOutlook).join(' · ');
+    // Weekly edition: 8 am school-run outlook across upcoming weekdays (temp + rain if >= 30%)
+    tomorrowLine = `8 am: ${outlookDays.slice(0, 4).map(fmt8amOutlook).join(' · ')}`;
   }
 
   const weekendDetail = outlookDays.filter(o => o.weekday === 'Saturday' || o.weekday === 'Sunday');
@@ -318,6 +355,9 @@ function parseSunTimes(html, iso) {
     high: snap.high,
     summary: snap.summary,
     at8: hourly.at8 || hourly.dailyMin,
+    at8_rain_pct: hourly.at8RainPct,
+    at8_rain: hourly.at8Rain,
+    at8_label: hourly.at8Label,
     daily_min: hourly.dailyMin,
     rain: snap.rain || 'under 5%',
     sunrise: sun.sunrise,
@@ -329,12 +369,18 @@ function parseSunTimes(html, iso) {
       high: nextSnap.high,
       summary: nextSnap.summary,
       at8: nextHourly.at8 || nextHourly.dailyMin,
+      at8_rain_pct: nextHourly.at8RainPct,
+      at8_rain: nextHourly.at8Rain,
       rain: nextSnap.rain || 'under 5%'
     } : null,
     outlook_days: outlookDays,
     weekend_detail: weekendDetail,
     source: cfg.weather_source_label || 'Met Office · London'
   };
+
+  const editionTitle = isWeekendEdition
+    ? (cfg.weekend_edition_title || 'The Weekend Family Table')
+    : (cfg.weekly_edition_title || 'The Weekly Family Table');
 
   console.log(JSON.stringify({
     file_date: targetIso,
@@ -343,7 +389,8 @@ function parseSunTimes(html, iso) {
     dow_idx: targetInfo.dowIdx,
     is_weekend: isWeekendEdition,
     edition_type: isWeekendEdition ? 'weekend' : 'weekly',
-    edition_label: isWeekendEdition ? 'Weekend edition' : 'Weekly edition',
+    edition_title: editionTitle,
+    edition_label: 'Breakfast edition',
     week_title: isWeekendEdition ? 'The weekend ahead' : 'The week ahead',
     next_edition: `${nextEditionDay}, ${cfg.next_edition_time || '7:45 am'}`,
     children: childrenTags,

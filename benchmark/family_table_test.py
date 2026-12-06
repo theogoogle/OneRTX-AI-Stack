@@ -41,7 +41,8 @@ def _sample_met(is_weekend: bool = False) -> dict:
             "dow_idx": 5,
             "is_weekend": True,
             "edition_type": "weekend",
-            "edition_label": "Weekend edition",
+            "edition_title": "The Weekend Family Table",
+            "edition_label": "Breakfast edition",
             "week_title": "The weekend ahead",
             "next_edition": "Monday, 7:45 am",
             "children": [
@@ -49,10 +50,10 @@ def _sample_met(is_weekend: bool = False) -> dict:
                 {"name": "Child Two", "tag": "22 months"},
             ],
             "week_days": [
-                {"iso": "2026-12-11", "day": "FRI", "num": "11", "weekday": "Friday", "default_pickup": "Parent A"},
-                {"iso": "2026-12-12", "day": "SAT", "num": "12", "weekday": "Saturday", "default_pickup": ""},
-                {"iso": "2026-12-13", "day": "SUN", "num": "13", "weekday": "Sunday", "default_pickup": ""},
-                {"iso": "2026-12-14", "day": "MON", "num": "14", "weekday": "Monday", "default_pickup": "Parent A"},
+                {"iso": "2026-12-11", "day": "FRI", "num": "11", "weekday": "Friday", "default_pickup": "Parent A", "at8": "9°", "at8_rain": None},
+                {"iso": "2026-12-12", "day": "SAT", "num": "12", "weekday": "Saturday", "default_pickup": "", "at8": "8°", "at8_rain": "40% rain"},
+                {"iso": "2026-12-13", "day": "SUN", "num": "13", "weekday": "Sunday", "default_pickup": "", "at8": "7°", "at8_rain": None},
+                {"iso": "2026-12-14", "day": "MON", "num": "14", "weekday": "Monday", "default_pickup": "Parent A", "at8": "6°", "at8_rain": None},
             ],
             "weather": {
                 "high": "10°",
@@ -72,7 +73,8 @@ def _sample_met(is_weekend: bool = False) -> dict:
         "dow_idx": 1,
         "is_weekend": False,
         "edition_type": "weekly",
-        "edition_label": "Weekly edition",
+        "edition_title": "The Weekly Family Table",
+        "edition_label": "Breakfast edition",
         "week_title": "The week ahead",
         "next_edition": "Friday, 7:45 am",
         "children": [
@@ -80,7 +82,7 @@ def _sample_met(is_weekend: bool = False) -> dict:
             {"name": "Child Two", "tag": "22 months"},
         ],
         "week_days": [
-            {"iso": f"2026-12-{7 + i:02d}", "day": d, "num": str(7 + i), "weekday": w, "default_pickup": p}
+            {"iso": f"2026-12-{7 + i:02d}", "day": d, "num": str(7 + i), "weekday": w, "default_pickup": p, "at8": f"{7 + (i % 3)}°", "at8_rain": ("40% rain" if d == "WED" else None)}
             for i, (d, w, p) in enumerate([
                 ("MON", "Monday", "Parent A"),
                 ("TUE", "Tuesday", "Parent B"),
@@ -196,8 +198,9 @@ def test_metoffice_script():
     cfg_path = FT_DIR / "config.example.json"
     met_mon = ft.fetch_metoffice("2026-12-07", cfg_path)
     assert met_mon["file_date"] == "2026-12-07"
-    assert met_mon["is_weekend"] is False and met_mon["edition_label"] == "Weekly edition"
+    assert met_mon["is_weekend"] is False and met_mon["edition_title"] == "The Weekly Family Table"
     assert met_mon["week_title"] == "The week ahead" and len(met_mon["week_days"]) == 7
+    assert all(d.get("at8") for d in met_mon["week_days"]), f"Missing per-day 8am temp: {met_mon['week_days']}"
     assert met_mon["next_edition"].startswith("Friday,"), met_mon["next_edition"]
     assert met_mon["weather"]["high"] is not None, f"Missing Met Office high: {met_mon['weather']}"
     assert len(met_mon["children"]) == 2
@@ -205,11 +208,12 @@ def test_metoffice_script():
     assert "months" in met_mon["children"][1]["tag"]
 
     met_fri = ft.fetch_metoffice("2026-12-11", cfg_path)
-    assert met_fri["is_weekend"] is True and met_fri["edition_label"] == "Weekend edition"
+    assert met_fri["is_weekend"] is True and met_fri["edition_title"] == "The Weekend Family Table"
     assert met_fri["week_title"] == "The weekend ahead"
     assert [d["day"] for d in met_fri["week_days"]] == ["FRI", "SAT", "SUN", "MON"], met_fri["week_days"]
+    assert all(d.get("at8") for d in met_fri["week_days"]), f"Missing weekend 8am temp: {met_fri['week_days']}"
     assert met_fri["next_edition"].startswith("Monday,"), met_fri["next_edition"]
-    print(f"  [PASS] fetch_metoffice.js Mon Weekly (7d -> {met_mon['next_edition']}) & Fri Weekend (4d -> {met_fri['next_edition']})")
+    print(f"  [PASS] fetch_metoffice.js Mon '{met_mon['edition_title']}' (7d 8am) & Fri '{met_fri['edition_title']}' (4d 8am)")
 
 
 def test_lock_and_clean_audit():
@@ -230,6 +234,8 @@ def test_lock_and_clean_audit():
         assert ed["kids"][0]["tag"] == "Age 10 · Year 6"
         assert ed["kids"][1]["tag"] == "22 months"
         assert ed["weather"]["at8"] == met["weather"]["at8"]
+        assert ed["edition_title"] == ("The Weekend Family Table" if is_wknd else "The Weekly Family Table")
+        assert all(d.get("at8") for d in ed["week"]), ed["week"]
         if is_wknd:
             assert ed["coming_up"][0]["day"] == "SUN" and ed["coming_up"][0]["num"] == "20" and ed["coming_up"][0]["when"] == "In 9 days", ed["coming_up"][0]
             assert ed["coming_up"][1]["day"] == "FRI" and ed["coming_up"][1]["num"] == "25" and ed["coming_up"][1]["when"] == "In 14 days", ed["coming_up"][1]

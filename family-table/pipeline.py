@@ -85,7 +85,7 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary before
   ],
   "school_run": null | {
     "note": "One short line summarizing morning drop-offs.",
-    "rows": [ ["Mon", "3:30 (club)", "Parent A", "4:00", "Parent B"], ... ]
+    "rows": [ ["Mon", "3:30 (club)", "Parent A", "5:00", "Parent B"], ... ]
   },
   "coming_up_note": "Birthdays, parties and key dates, next 4 weeks.",
   "coming_up": [
@@ -110,8 +110,8 @@ NON-NEGOTIABLE EDITORIAL RULES:
 2. THREAD REPLY CHECK FOR INVOICES: Read EVERY message in each Gmail thread. If a parent already replied confirming payment ("paid", "settled", "well received", etc.), DO NOT flag that bill as unpaid (you may briefly note next month's upcoming due date if on the calendar).
 3. PRIVACY: Strictly obey ALL privacy rules in family.md. NEVER output email addresses, phone numbers, home street addresses, IBANs/bank sort codes, job-interview/recruiting/work-party items, secret gifts/surprises, or private medical labels.
 4. WEEKLY (MONDAY) vs WEEKEND (FRIDAY):
-   - **Weekly edition (`is_weekend=false`, Monday):** `edition_label` = `"Weekly edition"`, `week_title` = `"The week ahead"`, `week` has ALL 7 days (`Mon–Sun`) from `metoffice.week_days` (with `pickup` on weekdays Mon–Fri, omitted on Sat/Sun), `school_run` has the 5 weekday rows (`Mon–Fri`, unless school holidays), `school_desk` gives 2–3 crisp weekly school/nursery briefs, `news` has **3** engaging kid-friendly stories, and **`town` MUST be `[]` (empty array)** — outings belong strictly in Friday's Weekend edition.
-   - **Weekend edition (`is_weekend=true`, Friday/Sat/Sun):** `edition_label` = `"Weekend edition"`, `week_title` = `"The weekend ahead"`, `week` covers ONLY the days in `metoffice.week_days` (`Fri/Sat/Sun/Mon` on Friday; `Sat/Sun/Mon` on Saturday; `Sun/Mon` on Sunday), `school_run` MUST be `null`, and `town` has **4** rich outing picks. Include `pickup` on Friday and Monday (from `default_pickup`), never on Saturday/Sunday. ONLY add bold `**Suggestion:** ` to open **Saturday or Sunday** slots matched to Met Office's live `weather.weekend_detail` / `weather.outlook_days` — NEVER add `**Suggestion:**` to Friday or Monday!
+   - **Weekly edition (`is_weekend=false`, Monday — "The Weekly Family Table"):** `week_title` = `"The week ahead"`, `week` has ALL 7 days (`Mon–Sun`) from `metoffice.week_days` (with `pickup` on weekdays Mon–Fri, omitted on Sat/Sun; 8 am weather badges are added automatically to every day), `school_run` has the 5 weekday rows (`Mon–Fri`, unless school holidays; ALWAYS put Child 1's home time + picker in columns 2–3 and Child 2's home time + picker in columns 4–5 — on split days like Friday NEVER merge both children into one cell, e.g. `["Fri", "3:15 (swim)", "Parent A", "5:00", "Parent B"]`), `school_desk` gives 2–3 crisp weekly school/nursery briefs, `news` has **3** engaging kid-friendly stories, and **`town` MUST be `[]` (empty array)** — outings belong strictly in Friday's Weekend edition.
+   - **Weekend edition (`is_weekend=true`, Friday/Sat/Sun — "The Weekend Family Table"):** `week_title` = `"The weekend ahead"`, `week` covers ONLY the days in `metoffice.week_days` (`Fri/Sat/Sun/Mon` on Friday; `Sat/Sun/Mon` on Saturday; `Sun/Mon` on Sunday; 8 am weather badges are added automatically), `school_run` MUST be `null`, and `town` has **4** rich outing picks. Include `pickup` on Friday and Monday (from `default_pickup`), never on Saturday/Sunday. ONLY add bold `**Suggestion:** ` to open **Saturday or Sunday** slots matched to Met Office's live `weather.weekend_detail` / `weather.outlook_days` — NEVER add `**Suggestion:**` to Friday or Monday!
 5. AROUND TOWN STRICT RULES (Weekend edition ONLY — `town` must be `[]` on Weekly editions):
    - Include at least ONE {membership_name} property (`where` starting literally with `"{membership_name} · "` — NO `<` or `>` angle brackets! — and noting free entry with membership / booking if required).
    - NEVER suggest banned outings (e.g. London blue plaques).
@@ -613,7 +613,7 @@ def lock_deterministic_fields(ed: dict[str, Any], met: dict[str, Any], cfg: dict
     ed["edition_label"] = met["edition_label"]
     ed["week_title"] = met["week_title"]
     ed["next_edition"] = met["next_edition"]
-    ed["edition_title"] = cfg.get("edition_title") or "The Family Table"
+    ed["edition_title"] = met.get("edition_title") or cfg.get("edition_title") or "The Family Table"
     ed["location_label"] = cfg.get("location_label") or "London"
     ed["footer_readers"] = cfg.get("footer_readers") or "Family edition"
 
@@ -650,6 +650,14 @@ def lock_deterministic_fields(ed: dict[str, Any], met: dict[str, Any], cfg: dict
             if isinstance(dst, dict):
                 dst["day"] = src["day"]
                 dst["num"] = src["num"]
+                if src.get("at8"):
+                    dst["at8"] = src["at8"]
+                else:
+                    dst.pop("at8", None)
+                if src.get("at8_rain"):
+                    dst["at8_rain"] = src["at8_rain"]
+                else:
+                    dst.pop("at8_rain", None)
                 if src["day"] in ("SAT", "SUN"):
                     dst.pop("pickup", None)
                 elif not dst.get("pickup") and src.get("default_pickup"):
@@ -1107,7 +1115,7 @@ def run_pipeline(
                 memory_result = {"error": str(e)}
         if create_draft:
             _emit_progress(progress_cb, "✉️ Saving Gmail draft with PDF attached…")
-            subject = f"{cfg.get('edition_title') or 'The Family Table'} · {met['subject_date']}"
+            subject = f"{ed.get('edition_title') or cfg.get('edition_title') or 'The Family Table'} · {met['subject_date']}"
             recipients = list(cfg.get("recipients") or [])
             draft_result = gc.create_or_update_gmail_draft(
                 creds, recipients, subject, body_md, Path(render_info["pdf"])
@@ -1123,9 +1131,11 @@ def run_pipeline(
                 render_info = render_broadsheet(edition_path, out_dir, cfg_file, print_a4=True, print_bg=print_bg)
                 print_img = Path(render_info["print_png"]) if render_info.get("print_png") else None
             if print_img and print_img.is_file():
+                print_cfg = dict(cfg)
+                print_cfg["edition_title"] = ed.get("edition_title") or cfg.get("edition_title") or "The Family Table"
                 print_result = print_broadsheet_a4(
                     print_img,
-                    cfg,
+                    print_cfg,
                     met["subject_date"],
                     wait_seconds=wait_print_s,
                     progress_cb=progress_cb,
@@ -1173,7 +1183,7 @@ def run_pipeline(
     }
     _emit_progress(
         progress_cb,
-        f"📰 {cfg.get('edition_title') or 'The Family Table'} ({met['subject_date']}) ready in {elapsed_s}s"
+        f"📰 {ed.get('edition_title') or cfg.get('edition_title') or 'The Family Table'} ({met['subject_date']}) ready in {elapsed_s}s"
         + (f" · draft {draft_result.get('action')}" if draft_result.get("draft_id") else "")
         + (" · printed A4" if print_result.get("printed") else ""),
         done=True,
