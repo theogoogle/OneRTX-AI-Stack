@@ -389,6 +389,14 @@ def _should_auto_print(
     if str(file_date) != cur.strftime("%Y-%m-%d"):
         return False, "not_today_edition", 0
 
+    raw_days = pcfg.get("days_of_week") if isinstance(pcfg.get("days_of_week"), list) else cfg.get("schedule_days")
+    allowed_days = {str(d).strip().lower() for d in (raw_days or ["Monday", "Friday"]) if str(d).strip()}
+    if allowed_days:
+        weekday_names = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+        today_name = weekday_names[cur.weekday()]
+        if today_name not in allowed_days and today_name[:3] not in allowed_days:
+            return False, f"not_scheduled_print_day ({today_name})", 0
+
     eh, em = _parse_hhmm(str(pcfg.get("earliest_time") or "07:45"), 7, 45)
     lh, lm = _parse_hhmm(str(pcfg.get("latest_time") or "10:00"), 10, 0)
     earliest = cur.replace(hour=eh, minute=em, second=0, microsecond=0)

@@ -529,6 +529,13 @@ def test_print_a4_render_and_schedule_guard():
     ok, reason, wait_s = ft._should_auto_print(cfg, "2026-11-30", datetime(2026, 11, 30, 7, 48, 0), "auto")
     assert ok and reason == "morning_window" and wait_s == 0, (ok, reason, wait_s)
 
+    # Friday (scheduled print day) prints; Wednesday (unscheduled) skips
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-12-04", datetime(2026, 12, 4, 7, 48, 0), "auto")
+    assert ok and reason == "morning_window" and wait_s == 0, (ok, reason, wait_s)
+
+    ok, reason, wait_s = ft._should_auto_print(cfg, "2026-12-02", datetime(2026, 12, 2, 7, 48, 0), "auto")
+    assert (not ok) and "not_scheduled_print_day" in reason, (ok, reason, wait_s)
+
     ok, reason, wait_s = ft._should_auto_print(cfg, "2026-11-30", datetime(2026, 11, 30, 14, 30, 0), "auto")
     assert (not ok) and "outside_morning_window" in reason, (ok, reason, wait_s)
 
