@@ -39,7 +39,7 @@ FALLBACK_TOOLS: list[tuple[str, str]] = [
     ("inspect_slides", "MANDATORY FIRST STEP whenever a .pptx is attached or the user wants to inspect or edit slides."),
     ("list_upcoming_events", "List the user's OWN personal/family Google Calendar appointments (NEVER public city/neighborhood events, concerts, or weather)."),
     ("read_email_thread", "Read the full plain-text content (including replies) of a specific Gmail thread returned by `search_emails`."),
-    ("run_deep_research", "Run multi-step autonomous web research (4 complementary sub-queries, parallel full-page reading, cited synthesis on Pro, plus downloadable PDF)."),
+    ("run_deep_research", "Run a deep research PDF report (ONLY for explicit deep/thorough research or in-depth reports — NEVER for news/latest info/updates)."),
     ("search_emails", "Search Gmail threads using Gmail search syntax or plain keywords. Returns compact metadata and `thread_id`."),
 ]
 
@@ -68,7 +68,8 @@ Rules for "tools" (array of matching tool names from AVAILABLE CUSTOM TOOLS belo
   * writing/building software code, scripts, scrapers, HTML/React apps, or dashboards,
   * proofreading, rewriting, or translating pasted text, or writing a generic cold outreach/marketing email template,
   * asking how protocols/passwords/settings work, general knowledge, or consumer retail product prices (like a console or TV),
-  * asking about public city/neighborhood events, things to do, concerts, weather, or news (use list_upcoming_events ONLY for the user's own calendar).
+  * asking about public city/neighborhood events, things to do, concerts, weather, or latest news/info/updates/roundups (built-in live web search handles current news & info directly; use list_upcoming_events ONLY for the user's own calendar).
+- Reserve run_deep_research STRICTLY for explicit requests for deep/thorough research or a comprehensive/in-depth report (e.g. "deep research", "research thoroughly", "recherche approfondie", "rapport approfondi") — NEVER select it for news, infos, actualités, latest updates, or weekly roundups.
 - Follow-ups: if RECENT CHAT TOOLS is shown and the message is a short follow-up about earlier results (e.g. "read the second one", "change slide 3"), pick the appropriate follow-up tool from AVAILABLE CUSTOM TOOLS.
 
 Rules for "tier" ("fast" | "code" | "deep"):
@@ -141,6 +142,11 @@ BENCH_CASES: list[tuple[str, str | None, str, tuple[str, ...]]] = [
     ("what are the events around Kensington and Chelsea this weekend?", None, "fast", ()),
     ("what are the events around Wimbledon and Putney this weekend?", None, "fast", ()),
     ("Quels sont les événements ou expos à Lyon ce week-end ?", None, "fast", ()),
+    ("donne moi toutes les dernieres infos stp sur l'IA de la derniere semaine", None, "fast", ()),
+    ("Give me all the latest info on AI from the past week", None, "fast", ()),
+    ("What are the latest AI news from the past week?", None, "fast", ()),
+    ("Quelles sont les dernières actualités tech cette semaine ?", None, "fast", ()),
+    ("Give me a quick roundup of the latest news on SpaceX", None, "fast", ()),
     ("Explain how photosynthesis works", None, "fast", ()),
     ("Solve: prove that for all integers n >= 1, 1^3 + 2^3 + ... + n^3 = (n(n+1)/2)^2", None, "deep", ()),
 ]

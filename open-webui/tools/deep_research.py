@@ -73,6 +73,37 @@ async def _upload_pdf(raw_bytes: bytes, filename: str, request: Any, user_dict: 
     return str(out_p), None
 
 
+def _resolve_synth_model(model_info: Any = None, metadata: Optional[dict] = None) -> str:
+    candidates: list[str] = []
+    if isinstance(model_info, str):
+        candidates.append(model_info)
+    elif isinstance(model_info, dict):
+        for k in ("id", "base_model_id", "model", "name"):
+            v = model_info.get(k)
+            if isinstance(v, str) and v.strip():
+                candidates.append(v)
+        info = model_info.get("info")
+        if isinstance(info, dict):
+            for k in ("id", "base_model_id", "name"):
+                v = info.get(k)
+                if isinstance(v, str) and v.strip():
+                    candidates.append(v)
+    if isinstance(metadata, dict):
+        for k in ("model_id", "model"):
+            v = metadata.get(k)
+            if isinstance(v, str) and v.strip():
+                candidates.append(v)
+            elif isinstance(v, dict) and isinstance(v.get("id"), str):
+                candidates.append(v["id"])
+    for raw in candidates:
+        mid = raw.strip().lower()
+        if mid.startswith("local-"):
+            mid = mid[6:]
+        if mid in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") or "qwen 4" in mid:
+            return "qwen4"
+    return "deep"
+
+
 class Tools:
     class Valves(BaseModel):
         emit_status: bool = Field(default=True, description="Show live Deep Research progress pills in Open WebUI.")
@@ -95,9 +126,11 @@ class Tools:
         __event_emitter__=None,
         __user__: Optional[dict] = None,
         __request__=None,
+        __model__: Any = None,
+        __metadata__: Optional[dict] = None,
     ) -> str:
         """
-        Run multi-step autonomous web research (4 complementary sub-queries, parallel full-page reading, cited synthesis on Pro, plus downloadable PDF report).
+        Run a deep research PDF report (ONLY for explicit deep/thorough research or in-depth reports — NEVER for news/latest info/updates).
 
         :param topic: Detailed research question or topic to investigate thoroughly.
         :param language: Output language ('auto' matches the user's language, or 'en'/'fr').
@@ -107,6 +140,7 @@ class Tools:
         if not engine_py.is_file():
             return "[TOOL_RESULT]\nDeep Research engine missing."
 
+        synth_model = _resolve_synth_model(__model__, __metadata__)
         await self._emit(__event_emitter__, "🔬 Starting local Deep Research…", done=False)
         py312 = _find_system_python312()
         loop = asyncio.get_running_loop()
@@ -116,7 +150,13 @@ class Tools:
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            cmd = [py312, "-I", "-X", "utf8", str(engine_py), "--topic", topic[:1000], "--language", language or "auto", "--out-dir", str(tdp)]
+            cmd = [
+                py312, "-I", "-X", "utf8", str(engine_py),
+                "--topic", topic[:1000],
+                "--language", language or "auto",
+                "--out-dir", str(tdp),
+                "--model", synth_model,
+            ]
             if not self.valves.export_pdf:
                 cmd.append("--no-pdf")
 

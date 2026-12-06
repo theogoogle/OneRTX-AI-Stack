@@ -88,7 +88,15 @@ def _strip_json(raw: str) -> dict[str, Any]:
     return json.loads(text)
 
 
-def generate_spec_on_pro(topic_or_content: str, visual_type: str = "auto", language: str = "auto") -> dict[str, Any]:
+def _normalize_model(model: str | None) -> str:
+    m = (model or "").strip().lower()
+    if m.startswith("local-"):
+        m = m[6:]
+    return "qwen4" if m in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") else "deep"
+
+
+def generate_spec_on_pro(topic_or_content: str, visual_type: str = "auto", language: str = "auto", model: str = "deep") -> dict[str, Any]:
+    synth_model = _normalize_model(model)
     lang_note = (
         f"Write all labels and text in {language}."
         if language and language.lower() not in ("auto", "")
@@ -100,7 +108,7 @@ def generate_spec_on_pro(topic_or_content: str, visual_type: str = "auto", langu
         else "Choose the most natural schema ('mindmap', 'infographic', or 'timeline') for the content."
     )
     payload = {
-        "model": "deep",
+        "model": synth_model,
         "temperature": 0.35,
         "max_tokens": 5000,
         "stream": False,
@@ -390,16 +398,19 @@ def main() -> int:
     ap.add_argument("--language", default="auto")
     ap.add_argument("--spec-file", default="")
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--model", default="deep")
     args = ap.parse_args()
 
     try:
+        synth_model = _normalize_model(args.model)
         if args.spec_file:
             spec = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
         elif args.topic.strip():
-            spec = generate_spec_on_pro(args.topic, args.type, args.language)
+            spec = generate_spec_on_pro(args.topic, args.type, args.language, model=synth_model)
         else:
             raise ValueError("Either --topic or --spec-file is required.")
         res = render_spec(spec, Path(args.out_dir))
+        res["model"] = synth_model
         print(json.dumps(res, ensure_ascii=False))
         return 0
     except Exception as e:

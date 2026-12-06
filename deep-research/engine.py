@@ -178,7 +178,22 @@ def _gather_sources(topic: str, queries: list[str]) -> list[dict[str, Any]]:
     return selected
 
 
-def _synthesize_report(topic: str, language: str, queries: list[str], sources: list[dict[str, Any]]) -> str:
+def _normalize_model(model: str | None) -> str:
+    m = (model or "").strip().lower()
+    if m.startswith("local-"):
+        m = m[6:]
+    return "qwen4" if m in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") else "deep"
+
+
+def _synthesize_report(
+    topic: str,
+    language: str,
+    queries: list[str],
+    sources: list[dict[str, Any]],
+    model: str = "deep",
+) -> str:
+    synth_model = _normalize_model(model)
+    label = "Qwen 4" if synth_model == "qwen4" else "Pro"
     today = web_search.today_text()
     lang_rule = (
         f"Write the entire report in {language}."
@@ -208,7 +223,7 @@ def _synthesize_report(topic: str, language: str, queries: list[str], sources: l
         + "\n\n---\n\n".join(src_blocks)
     )
     payload = {
-        "model": "deep",
+        "model": synth_model,
         "temperature": 0.3,
         "max_tokens": 10000,
         "stream": False,
@@ -233,18 +248,26 @@ def _synthesize_report(topic: str, language: str, queries: list[str], sources: l
     content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     content = re.sub(r"(?is)<think>.*?</think>", "", content).strip()
     if not content:
-        raise RuntimeError("Pro returned an empty deep research report.")
+        raise RuntimeError(f"{label} returned an empty deep research report.")
     return content
 
 
-def run_research(topic: str, language: str = "auto", out_dir: Path | None = None, export_pdf_flag: bool = True) -> dict[str, Any]:
+def run_research(
+    topic: str,
+    language: str = "auto",
+    out_dir: Path | None = None,
+    export_pdf_flag: bool = True,
+    model: str = "deep",
+) -> dict[str, Any]:
+    synth_model = _normalize_model(model)
+    label = "Qwen 4" if synth_model == "qwen4" else "Pro"
     t0 = time.time()
     _emit("🧭 Planning 4 complementary research angles…", done=False)
     queries = _plan_queries_cpu(topic)
     _emit(f"🔍 Searching {len(queries)} research queries via Tavily…", done=False)
     sources = _gather_sources(topic, queries)
-    _emit(f"🧠 Synthesizing cited report across {len(sources)} full sources on Pro…", done=False)
-    report = _synthesize_report(topic, language, queries, sources)
+    _emit(f"🧠 Synthesizing cited report across {len(sources)} full sources on {label}…", done=False)
+    report = _synthesize_report(topic, language, queries, sources, model=synth_model)
 
     pdf_path = None
     if export_pdf_flag and out_dir is not None:
@@ -269,6 +292,7 @@ def run_research(topic: str, language: str = "auto", out_dir: Path | None = None
     return {
         "ok": True,
         "topic": topic,
+        "model": synth_model,
         "queries": queries,
         "sources_count": len(sources),
         "sources": [{"title": s["title"], "url": s["url"], "published": s.get("published")} for s in sources],
@@ -284,11 +308,12 @@ def main() -> int:
     ap.add_argument("--language", default="auto")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--no-pdf", action="store_true")
+    ap.add_argument("--model", default="deep")
     args = ap.parse_args()
 
     out_d = Path(args.out_dir) if args.out_dir else None
     try:
-        res = run_research(args.topic, args.language, out_d, export_pdf_flag=not args.no_pdf)
+        res = run_research(args.topic, args.language, out_d, export_pdf_flag=not args.no_pdf, model=args.model)
         print(json.dumps(res, ensure_ascii=False))
         return 0
     except Exception as e:

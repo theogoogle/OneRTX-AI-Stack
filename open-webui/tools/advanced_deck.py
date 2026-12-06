@@ -423,11 +423,43 @@ def _router_post_json(path: str, payload: dict, timeout: int = 300) -> dict:
         conn.close()
 
 
-def _ask_pro_code(system_prompt: str, user_prompt: str, budget_max_tokens: int = 16384) -> str:
+def _resolve_synth_model(model_info: Any = None, metadata: Optional[dict] = None) -> str:
+    candidates: list[str] = []
+    if isinstance(model_info, str):
+        candidates.append(model_info)
+    elif isinstance(model_info, dict):
+        for k in ("id", "base_model_id", "model", "name"):
+            v = model_info.get(k)
+            if isinstance(v, str) and v.strip():
+                candidates.append(v)
+        info = model_info.get("info")
+        if isinstance(info, dict):
+            for k in ("id", "base_model_id", "name"):
+                v = info.get(k)
+                if isinstance(v, str) and v.strip():
+                    candidates.append(v)
+    if isinstance(metadata, dict):
+        for k in ("model_id", "model"):
+            v = metadata.get(k)
+            if isinstance(v, str) and v.strip():
+                candidates.append(v)
+            elif isinstance(v, dict) and isinstance(v.get("id"), str):
+                candidates.append(v["id"])
+    for raw in candidates:
+        mid = raw.strip().lower()
+        if mid.startswith("local-"):
+            mid = mid[6:]
+        if mid in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") or "qwen 4" in mid:
+            return "qwen4"
+    return "deep"
+
+
+def _ask_pro_code(system_prompt: str, user_prompt: str, budget_max_tokens: int = 16384, model: str = "deep") -> str:
+    synth_model = "qwen4" if (model or "").strip().lower() == "qwen4" else "deep"
     data = _router_post_json(
         "/v1/chat/completions",
         {
-            "model": "deep",
+            "model": synth_model,
             "stream": False,
             "temperature": 0.4,
             "max_tokens": budget_max_tokens,
@@ -1583,6 +1615,8 @@ class Tools:
         __event_emitter__=None,
         __user__: Optional[dict] = None,
         __request__=None,
+        __model__: Any = None,
+        __metadata__: Optional[dict] = None,
     ) -> str:
         """Build a bespoke, agency-grade editable PowerPoint (.pptx) with live research, topic-matched visuals (300-DPI matplotlib charts OR verified editorial photography + color swatches), LibreOffice PNG rendering, Gemma 4 Vision QA, and an automatic visual polish pass.
 
@@ -1595,6 +1629,8 @@ class Tools:
         :param include_cover_art: Set true only if the user specifically asks for AI-generated cover artwork (+55 s).
         """
         t0 = time.time()
+        synth_model = _resolve_synth_model(__model__, __metadata__)
+        model_label = "Qwen 4" if synth_model == "qwen4" else "Pro"
         editorial_mode = _is_editorial_visual_topic(topic, instructions)
         n_slides = _choose_slide_count(slide_count, topic, instructions)
         py312 = _find_py312()
@@ -1625,11 +1661,11 @@ class Tools:
             await self._emit(__event_emitter__, "🖼️ Generating bespoke cover artwork (Qwen-Image-2.1)…", done=False)
             has_cover_art = await asyncio.to_thread(_generate_cover_art, topic, assets_dir / "cover_art.png")
 
-        # 3. Generate bespoke deck_kit + matplotlib/photo script via Pro (Qwen 3.6, 45 tok/s)
+        # 3. Generate bespoke deck_kit + matplotlib/photo script via selected Pro/Qwen 4 model
         design_pill = (
-            f"🎨 Designing bespoke {n_slides}-slide editorial lookbook deck…"
+            f"🎨 Designing bespoke {n_slides}-slide editorial lookbook deck on {model_label}…"
             if editorial_mode
-            else f"🎨 Designing bespoke {n_slides}-slide deck & matplotlib charts…"
+            else f"🎨 Designing bespoke {n_slides}-slide deck & matplotlib charts on {model_label}…"
         )
         await self._emit(__event_emitter__, design_pill, done=False)
         user_brief = [
@@ -1654,7 +1690,7 @@ class Tools:
         if facts_block:
             user_brief.append("\n" + facts_block)
 
-        raw_reply = await asyncio.to_thread(_ask_pro_code, _DECK_CODER_SYSTEM, "\n".join(user_brief))
+        raw_reply = await asyncio.to_thread(_ask_pro_code, _DECK_CODER_SYSTEM, "\n".join(user_brief), 16384, synth_model)
         code = _ensure_widescreen_code(_extract_python_code(raw_reply))
         if not code:
             await self._emit(__event_emitter__, "⚠️ Could not extract slide builder script", done=True)
@@ -1664,7 +1700,7 @@ class Tools:
         pptx_path = work_dir / "deck.pptx"
         build_log = work_dir / "build.log"
         log_lines: list[str] = [
-            f"topic={topic!r} n_slides={n_slides} editorial={editorial_mode} photos={len(verified_photos)} lang={language!r} query={search_query!r}"
+            f"topic={topic!r} model={synth_model} n_slides={n_slides} editorial={editorial_mode} photos={len(verified_photos)} lang={language!r} query={search_query!r}"
         ]
 
         # 4. Validate AST + execute (up to 2 fast surgical traceback/AST repair passes if needed)
@@ -1688,7 +1724,7 @@ class Tools:
                     "(do not rewrite untouched slides).\n\n"
                     f"```python\n{code}\n```"
                 )
-                fixed_reply = await asyncio.to_thread(_ask_pro_code, _DECK_POLISH_SYSTEM, fix_prompt)
+                fixed_reply = await asyncio.to_thread(_ask_pro_code, _DECK_POLISH_SYSTEM, fix_prompt, 16384, synth_model)
                 fixed_code = _apply_surgical_patches(code, fixed_reply)
                 if fixed_code and fixed_code != code:
                     code = fixed_code
@@ -1733,7 +1769,7 @@ class Tools:
                     "issues (do not rewrite untouched slides)."
                 )
                 try:
-                    pol_reply = await asyncio.to_thread(_ask_pro_code, _DECK_POLISH_SYSTEM, polish_prompt)
+                    pol_reply = await asyncio.to_thread(_ask_pro_code, _DECK_POLISH_SYSTEM, polish_prompt, 16384, synth_model)
                     pol_code = _apply_surgical_patches(code, pol_reply)
                     if pol_code and pol_code != code and not _audit_generated_code(pol_code):
                         bak_pptx = work_dir / "deck_v1.pptx"

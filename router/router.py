@@ -439,7 +439,7 @@ KNOWN_TOOL_FALLBACK_DESCS = {
     "inspect_slides": "Inspect or read an attached .pptx presentation or template.",
     "list_upcoming_events": "List the user's OWN personal/family Google Calendar appointments (NEVER public city/neighborhood events, concerts, or weather).",
     "read_email_thread": "Read the full content (including replies) of a specific Gmail thread.",
-    "run_deep_research": "Run multi-step autonomous web research with cited synthesis and downloadable PDF.",
+    "run_deep_research": "Run a deep research PDF report (ONLY for explicit deep/thorough research or in-depth reports — NEVER for news/latest info/updates).",
     "search_emails": "Search Gmail threads using keywords or Gmail syntax and return matching metadata + thread_id.",
 }
 GENERIC_CUSTOM_TOOL_SYSTEM = (
@@ -464,7 +464,8 @@ Rules for "tools" (array of matching tool names from AVAILABLE CUSTOM TOOLS belo
   * writing/building software code, scripts, scrapers, HTML/React apps, or dashboards,
   * proofreading, rewriting, or translating pasted text, or writing a generic cold outreach/marketing email template,
   * asking how protocols/passwords/settings work, general knowledge, or consumer retail product prices (like a console or TV),
-  * asking about public city/neighborhood events, things to do, concerts, weather, or news (use list_upcoming_events ONLY for the user's own calendar).
+  * asking about public city/neighborhood events, things to do, concerts, weather, or latest news/info/updates/roundups (built-in live web search handles current news & info directly; use list_upcoming_events ONLY for the user's own calendar).
+- Reserve run_deep_research STRICTLY for explicit requests for deep/thorough research or a comprehensive/in-depth report (e.g. "deep research", "research thoroughly", "recherche approfondie", "rapport approfondi") — NEVER select it for news, infos, actualités, latest updates, or weekly roundups.
 - Follow-ups: if RECENT CHAT TOOLS is shown and the message is a short follow-up about earlier results (e.g. "read the second one", "change slide 3"), pick the appropriate follow-up tool from AVAILABLE CUSTOM TOOLS.
 
 Rules for "tier" ("fast" | "code" | "deep"):
