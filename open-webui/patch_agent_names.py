@@ -55,7 +55,13 @@ def _display_name(agent, model):
     name = AGENT_DISPLAY_NAMES.get(agent.get('id'))
     if not name:
         return f'{{agent["id"]}}/{{model["id"]}}'
-    return name if len(agent.get('models') or []) <= 1 else f'{{name}} ({{model["id"]}})'
+    mid = str(model.get('id') or '')
+    if agent.get('id') == 'opencode':
+        if 'qwen4' in mid.lower():
+            return '\U0001f9ea Open Code (Qwen 4 Trial)'
+        if 'local-think' in mid.lower():
+            return name
+    return name if len(agent.get('models') or []) <= 1 else f'{{name}} ({{mid}})'
 
 '''
 
@@ -175,6 +181,9 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
             next((c for c in cands if (c.get('agent') or {{}}).get('model') == resume_model), None)
             if resume_model
             else None
+        ) or next(
+            (c for c in cands if 'local-think' in str((c.get('agent') or {{}}).get('model') or '')),
+            None,
         ) or (cands[0] if cands else None)
         if not chosen:
             return model_id
@@ -256,6 +265,16 @@ def patch_main(pkg: Path) -> None:
                 src = src.replace(old_t, "HTTPConnection('127.0.0.1', 4000, timeout=35)", 1)
                 changed.append("auto-helper-timeout")
                 break
+        old_chosen = "        ) or (cands[0] if cands else None)\n"
+        new_chosen = (
+            "        ) or next(\n"
+            "            (c for c in cands if 'local-think' in str((c.get('agent') or {}).get('model') or '')),\n"
+            "            None,\n"
+            "        ) or (cands[0] if cands else None)\n"
+        )
+        if old_chosen in src and "'local-think' in str((c.get('agent')" not in src:
+            src = src.replace(old_chosen, new_chosen, 1)
+            changed.append("auto-prefer-local-think")
 
     if MODELS_TID_MARKER not in src and AUTO_HELPER_MARKER in src:
         if src.count(MODELS_TID_TARGET) == 1:
@@ -298,6 +317,19 @@ def patch_discovery(pkg: Path) -> None:
             updated = True
         if META_TARGET in src and "'description': AGENT_DESCRIPTIONS" not in src:
             src = src.replace(META_TARGET, META_REPLACEMENT, 1)
+            updated = True
+        old_disp = "    return name if len(agent.get('models') or []) <= 1 else f'{name} ({model[\"id\"]})'"
+        new_disp = (
+            "    mid = str(model.get('id') or '')\n"
+            "    if agent.get('id') == 'opencode':\n"
+            "        if 'qwen4' in mid.lower():\n"
+            "            return '\U0001f9ea Open Code (Qwen 4 Trial)'\n"
+            "        if 'local-think' in mid.lower():\n"
+            "            return name\n"
+            "    return name if len(agent.get('models') or []) <= 1 else f'{name} ({mid})'"
+        )
+        if old_disp in src and "Open Code (Qwen 4 Trial)" not in src:
+            src = src.replace(old_disp, new_disp, 1)
             updated = True
         if updated:
             path.write_text(src.replace("\n", nl), encoding="utf-8")
