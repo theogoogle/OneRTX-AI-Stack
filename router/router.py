@@ -1577,6 +1577,8 @@ def _brief_for_tools(selected_set):
 def select_custom_tools(body, allow_cached_catalog=False, extra_catalog=None):
     """Discover custom tools in body and match relevant tool(s) semantically (cached 60s across pipeline stages)."""
     empty = {"tools": set(), "tier": "", "ran": False, "system": "", "budget": None, "label": "", "skip_web": True}
+    if is_coding_agent_tools(body):
+        return empty
     catalog = discover_custom_tools(body)
     if not catalog and extra_catalog:
         catalog = extra_catalog
@@ -3159,6 +3161,7 @@ class Handler(BaseHTTPRequestHandler):
         if (
             door == "openai"
             and tier != "screen"
+            and not is_coding_agent_tools(body)
             and not ((ADVANCED_DECK_TOOLS | FAMILY_TABLE_TOOLS) & tool_names(body))
             and not ((IMAGE_GEN_TOOLS & tool_names(body)) and has_image_gen_intent(body))
         ):

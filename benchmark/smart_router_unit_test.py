@@ -772,6 +772,35 @@ def test_post_image_turn2_and_single_file_html_routing():
     assert "[HTML_FOOTER_CHECKED]" in out_buf.getvalue().decode("utf-8", "replace")
 
 
+def test_coding_agent_tools_never_stripped_by_custom_tool_router():
+    """OpenCode / coding-agent payloads must never be filtered by Open WebUI's select_custom_tools."""
+    opencode_tools = [
+        {"type": "function", "function": {"name": n, "description": d, "parameters": {"type": "object", "properties": {}}}}
+        for n, d in [
+            ("read", "Read a file"),
+            ("write", "Write a file"),
+            ("edit", "Edit a file"),
+            ("bash", "Execute shell command"),
+            ("glob", "Find files"),
+            ("grep", "Search files"),
+            ("list", "List directory"),
+            ("webfetch", "Fetch web URL"),
+            ("websearch", "Search web"),
+            ("todowrite", "Manage structured task list"),
+            ("question", "Ask the user a question"),
+            ("scene3d_make_3d_scene", "Generate 3D scene"),
+        ]
+    ]
+    body = {
+        "model": "local-qwen4",
+        "tools": opencode_tools,
+        "messages": [{"role": "user", "content": "Recover the lost commit from git reflog and fix calc.py"}],
+    }
+    assert router.is_coding_agent_tools(body) is True
+    sel = router.select_custom_tools(body)
+    assert sel["tools"] == set(), f"select_custom_tools must ignore coding-agent sessions, got {sel}"
+
+
 def main():
     tests = [
         test_openai_to_anthropic_tools_roundtrip,
@@ -786,6 +815,7 @@ def main():
         test_voice_tts_routing_and_chunking,
         test_tool_call_dedup_and_loop_cut,
         test_post_image_turn2_and_single_file_html_routing,
+        test_coding_agent_tools_never_stripped_by_custom_tool_router,
     ]
     for fn in tests:
         fn()
