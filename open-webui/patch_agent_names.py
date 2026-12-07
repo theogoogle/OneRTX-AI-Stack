@@ -155,17 +155,23 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
         if not is_new and cid:
             umsg = form_data.get('user_message') or form_data.get('parent_message') or {{}}
             pid = umsg.get('parentId') or form_data.get('parent_id')
-            if pid:
+            for _ in range(3):
+                if not pid:
+                    break
                 prev_msg = await Chats.get_message_by_id_and_message_id(cid, pid)
+                if not prev_msg:
+                    break
                 tok = ((prev_msg or {{}}).get('meta') or {{}}).get('agent')
                 dec = _decode_token(tok) if isinstance(tok, str) else None
-                if dec and dec.get('purpose') == 'terminal-agent':
+                if dec and (dec.get('typ') == 'agent_session' or dec.get('purpose') == 'terminal-agent'):
                     if dec.get('provider') == 'opencode':
                         want_opencode = True
                         tid = dec.get('terminal_id') or tid
                         resume_model = dec.get('model')
+                        break
                     else:
                         return model_id
+                pid = prev_msg.get('parentId')
         if not want_opencode:
             rc = await _asyncio.to_thread(_router_route_check_sync, form_data.get('messages') or [])
             want_opencode = rc.get('dispatch') == 'opencode'
@@ -275,6 +281,41 @@ def patch_main(pkg: Path) -> None:
         if old_chosen in src and "'local-think' in str((c.get('agent')" not in src:
             src = src.replace(old_chosen, new_chosen, 1)
             changed.append("auto-prefer-local-think")
+        old_resume = (
+            "            if pid:\n"
+            "                prev_msg = await Chats.get_message_by_id_and_message_id(cid, pid)\n"
+            "                tok = ((prev_msg or {}).get('meta') or {}).get('agent')\n"
+            "                dec = _decode_token(tok) if isinstance(tok, str) else None\n"
+            "                if dec and dec.get('purpose') == 'terminal-agent':\n"
+            "                    if dec.get('provider') == 'opencode':\n"
+            "                        want_opencode = True\n"
+            "                        tid = dec.get('terminal_id') or tid\n"
+            "                        resume_model = dec.get('model')\n"
+            "                    else:\n"
+            "                        return model_id\n"
+        )
+        new_resume = (
+            "            for _ in range(3):\n"
+            "                if not pid:\n"
+            "                    break\n"
+            "                prev_msg = await Chats.get_message_by_id_and_message_id(cid, pid)\n"
+            "                if not prev_msg:\n"
+            "                    break\n"
+            "                tok = ((prev_msg or {}).get('meta') or {}).get('agent')\n"
+            "                dec = _decode_token(tok) if isinstance(tok, str) else None\n"
+            "                if dec and (dec.get('typ') == 'agent_session' or dec.get('purpose') == 'terminal-agent'):\n"
+            "                    if dec.get('provider') == 'opencode':\n"
+            "                        want_opencode = True\n"
+            "                        tid = dec.get('terminal_id') or tid\n"
+            "                        resume_model = dec.get('model')\n"
+            "                        break\n"
+            "                    else:\n"
+            "                        return model_id\n"
+            "                pid = prev_msg.get('parentId')\n"
+        )
+        if old_resume in src:
+            src = src.replace(old_resume, new_resume, 1)
+            changed.append("auto-resume-agent-session-typ")
 
     if MODELS_TID_MARKER not in src and AUTO_HELPER_MARKER in src:
         if src.count(MODELS_TID_TARGET) == 1:

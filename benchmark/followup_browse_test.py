@@ -127,7 +127,10 @@ def main():
             if not line.startswith("data: ") or line == "data: [DONE]":
                 continue
             ev = json.loads(line[6:])
-            delta = ev["choices"][0].get("delta") or {}
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
             if delta.get("content"):
                 content_parts.append(delta["content"])
     elapsed = round(time.time() - t0, 1)

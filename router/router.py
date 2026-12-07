@@ -928,7 +928,7 @@ def classify_coding_with_lfm(text):
         shape = "chat"
     elif (
         len(text) < 180
-        and text.rstrip().endswith("?")
+        and "?" in text
         and QUICK_HOWTO_QA_RE.search(snippet)
         and not MATH_PROBLEM_RE.search(snippet)
         and not has_pasted_code
@@ -2010,6 +2010,7 @@ def decide(body, door):
             or any(
                 any(k in user_text(m.get("content")) for k in ("pptx_studio", "inspect_pptx_visually", "search_slide_facts", "publish_pptx", ".pptx"))
                 for m in msgs_a
+                if m.get("role") != "system"
             )
         )
         if is_pptx_session:
