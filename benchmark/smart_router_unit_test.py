@@ -801,6 +801,28 @@ def test_coding_agent_tools_never_stripped_by_custom_tool_router():
     assert sel["tools"] == set(), f"select_custom_tools must ignore coding-agent sessions, got {sel}"
 
 
+def test_deep_budget_16k_and_buffered_tool_toks_guard():
+    """Pro/Qwen4 chat tier gets 16384 thinking budget and _build_usage_stats rejects 0.05s buffered tool spikes."""
+    assert router.DEEP_BUDGET == 16384
+    models = {router.MODELS["deep"]: {}, router.MODELS["qwen4"]: {}, router.MODELS["code"]: {}}
+    m_q4, th_q4, b_q4, _ = router.plan("qwen4", models)
+    assert m_q4 == router.MODELS["qwen4"] and th_q4 is True and b_q4 == 16384
+    m_dp, th_dp, b_dp, _ = router.plan("deep", models)
+    assert m_dp == router.MODELS["deep"] and th_dp is True and b_dp == 16384
+
+    now = router.time.time()
+    # Buffered Anthropic tool_use turn: 2907 tokens over 80s wall time, emitted in final 0.05s
+    entry_buf = {}
+    u_buf = router._build_usage_stats(5000, 2907, now - 80.0, now - 0.05, entry_buf)
+    assert 30.0 <= entry_buf["tok_s"] <= 40.0, f"expected ~36 tok/s fallback, got {entry_buf}"
+    assert u_buf["response_token/s"] == entry_buf["tok_s"]
+
+    # Normal fast streaming turn (e.g. 4B 3D coder at 110 tok/s after 2s TTFT) keeps TTFT-excluded gen_s
+    entry_fast = {}
+    router._build_usage_stats(1000, 1100, now - 12.0, now - 10.0, entry_fast)
+    assert 105.0 <= entry_fast["tok_s"] <= 115.0, f"expected ~110 tok/s preserved, got {entry_fast}"
+
+
 def main():
     tests = [
         test_openai_to_anthropic_tools_roundtrip,
@@ -816,6 +838,7 @@ def main():
         test_tool_call_dedup_and_loop_cut,
         test_post_image_turn2_and_single_file_html_routing,
         test_coding_agent_tools_never_stripped_by_custom_tool_router,
+        test_deep_budget_16k_and_buffered_tool_toks_guard,
     ]
     for fn in tests:
         fn()

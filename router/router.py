@@ -136,7 +136,7 @@ MODEL_LABELS = {
 THINK_BUDGET = 4000            # Qwen3.6: ~90 s of thinking
 # Writing or fixing software from a chat app: 4000 was too little to trace a 1,600-line app (2026-11-07 replay: the
 # thinking hit the cap and the "fix" guessed a wrong cause). ~6 more minutes at most, only for coding requests.
-CODE_THINK_BUDGET = 16000
+CODE_THINK_BUDGET = 16384
 AGENT_THINK_BUDGET = 8192              # per-turn thinking cap for external-tool coding agents (Open Code & Claude Code)
 AGENT_PRO_OVERFLOW_TOKENS = 38000      # coding agent turns above 38K input+tools tokens overflow to Pro (256K, 45 tok/s)
 CHAT_CODE_OVERFLOW_TOKENS = 35000      # single-shot chat coding above 35K input tokens overflows to Pro (256K)
@@ -153,7 +153,7 @@ THREED_CODER_SYSTEM = ("Use only the Three.js core ES module from\n"
                        "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js.\n"
                        "Do not import addons or legacy examples/js paths;\n"
                        "implement any camera controls directly inside the HTML.")   # its model card's system prompt
-DEEP_BUDGET = 4000             # Qwen3.8: ~9 min of thinking at ~7.6 tok/s (was 2048 for speed until 2026-11-07)
+DEEP_BUDGET = 16384            # Fast 35-45 tok/s MoE flagship (Pro / Qwen 4): stops early on easy prompts, full 16K headroom on hard math/reasoning/debugging
 DEEP_MAX_INPUT_TOKENS = 65536  # auto sends "deep" inputs up to this size to Qwen3.8 (reads ~270-450 tok/s)
 THREED_MIN_MAX_TOKENS = 16000  # 4000 thinking + a full HTML scene (~6-10K tokens)
 THREED_SYSTEM = ("Use only the Three.js core ES module from\n"
@@ -2312,7 +2312,16 @@ def prepare_openai(body, tier, model, thinking):
 
 
 def _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry):
-    gen_s = max(0.05, time.time() - (first_token_at or started))
+    now = time.time()
+    wall_s = max(0.05, now - started)
+    gen_s = max(0.05, now - (first_token_at or started))
+    # LM Studio's Anthropic stream buffers tool_use JSON until right before message_stop,
+    # making (now - first_token_at) ~0.05s and producing fake 1,000-58,000 tok/s spikes.
+    if out_tokens > 0 and (
+        (gen_s < 0.25 and wall_s > 0.8 and out_tokens >= 20)
+        or (wall_s > 0.8 and (out_tokens / gen_s) > 250.0)
+    ):
+        gen_s = wall_s
     tok_s = round(out_tokens / gen_s, 1) if out_tokens > 0 else 0.0
     if out_tokens > 0:
         entry["output_tokens"] = out_tokens
@@ -2441,7 +2450,7 @@ def is_coding_request(tier, reason):
     """Writing, fixing, or answering about software."""
     if tier in ("3d", "code"):
         return True
-    if tier in ("think", "deep", "fast") and any(s in (reason or "") for s in CODING_REASON_MARKS):
+    if tier in ("think", "deep", "qwen4", "fast") and any(s in (reason or "") for s in CODING_REASON_MARKS):
         return True
     if tier == "think" and reason == "forced by model name":
         return True
@@ -2450,7 +2459,7 @@ def is_coding_request(tier, reason):
 
 def needs_coding_brief(tier, reason):
     """True when a chat coding response should get complete-file / surgical-patch instructions and 16K thinking."""
-    if tier not in ("think", "deep", "3d"):
+    if tier not in ("think", "deep", "qwen4", "3d"):
         return False
     if "quick code Q&A" in (reason or ""):
         return False
