@@ -9,9 +9,9 @@ Doors:
 Tiers (measured on a 12 GB RTX GPU + 64 GB RAM):
   fast    Gemma 4 12B              ~53-55 tok/s thinking off  Flash (GPU): DEFAULT for questions, writing, translation, images (192K)
   flash   Qwen3.5-4B (CPU)         ~25 tok/s    thinking off  Flash (CPU): instant answers when GPU is busy (64K)
-  code    Qwen3.8-27B (IQ3_S)      ~12.3 tok/s  thinking off  Coding / Planning without thinking (64K)
-  think   Qwen3.8-27B (IQ3_S)      ~12.3 tok/s  thinking on   Coding / Planning, Open Code, Claude Code (64K, cap 4000/16384)
-  deep    Qwen3.6-35B-A3B (MoE)    ~46 tok/s    thinking on   Pro: complex non-coding queries & >64K long context (256K, cap 4000)
+  code    Qwen4-35B-A3B (UD-Q4_K_XL) ~37 tok/s  thinking off  Coding / Planning without thinking (256K)
+  think   Qwen4-35B-A3B (UD-Q4_K_XL) ~37 tok/s  thinking on   Coding / Planning, Open Code, Claude Code (256K, cap 16384 / 8192 agent)
+  deep    Qwen4-35B-A3B (UD-Q4_K_XL) ~37 tok/s  thinking on   Pro: flagship reasoning, coding, vision & 256K long context (cap 16384)
   3d      Qwen3.5-4B-3D-Coder      ~50 tok/s    thinking on   Three.js / voxel / 3D scenes (cap 40000 + stall watchdog)
   screen  NorthCUA-Nano 9B         ~73 tok/s    thinking on   Computer Use / Browser Use / Desktop Use (128K)
 
@@ -77,23 +77,22 @@ LMSTUDIO_HOST, LMSTUDIO_PORT = "127.0.0.1", int(os.environ.get("LMSTUDIO_PORT", 
 
 MODELS = {
     "fast": "gemma-4-12b-it-qat",
-    "code": "qwen3.8-27b-gsq-rco",
-    "deep": "qwen3.6-35b-a3b",
+    "code": "qwen4-35b-a3b",
+    "deep": "qwen4-35b-a3b",
     "qwen4": "qwen4-35b-a3b",
     "3d": "qwen3.5-4b-3d-coder",
     "screen": "northcua-nano",
     "flash": "qwen3.5-4b",            # unsloth Qwen3.5-4B UD-Q4_K_XL, CPU only, always loaded (2026-11-07)
 }
+FALLBACK_FLAGSHIP_MODEL = "qwen3.6-35b-a3b"
 ROUTER_MODEL = "lfm3-1.7b"
 FLASH_MODEL = MODELS["flash"]
 SEMANTIC_ROUTER_MODEL = FLASH_MODEL   # benchmarked 100.0% (vs 84.0% on lfm3-1.7b) on EN/FR dynamic tool + tier routing
 # Raw model names picked in Open WebUI's model list -> the tier that gives them the right protections (see decide())
 RAW_MODEL_TIER = {
-    MODELS["code"]: "think",
-    "qwen3.8-27b-gsq-rco@iq3_s": "think",
     MODELS["deep"]: "deep",
-    MODELS["qwen4"]: "qwen4",
-    "qwen4-35b-a3b@q4_k_xl": "qwen4",
+    "qwen4-35b-a3b@q4_k_xl": "deep",
+    FALLBACK_FLAGSHIP_MODEL: "deep",
     MODELS["fast"]: "fast",
     "unsloth/gemma-4-12b-it-qat": "fast",
     "gemma-4-12b-it-qat": "fast",
@@ -101,6 +100,8 @@ RAW_MODEL_TIER = {
 }
 RETIRED_MODEL_REDIRECTS = {
     "google/gemma-4-12b-qat": "fast",
+    "qwen3.8-27b-gsq-rco": "think",
+    "qwen3.8-27b-gsq-rco@iq3_s": "think",
 }
 CPU_MODELS = {ROUTER_MODEL, FLASH_MODEL}     # never on the GPU: no swap guard, no waiting
 # Qwen3.5 model card, instruct (non-thinking) mode for general tasks
@@ -115,7 +116,7 @@ MODEL_LABELS = {
     "think": "\U0001f4bb Coding / Planning",
     "deep": "\U0001f9e0 Pro",
     "pro": "\U0001f9e0 Pro",
-    "qwen4": "\U0001f9ea Qwen 4 (Trial)",
+    "qwen4": "\U0001f9e0 Pro (Qwen 4)",
     "3d": "\U0001f9ca 3D Scene Generator",
     "screen": "\U0001f5a5️ Computer use",
     "flash": "⚡ Flash (CPU)",
@@ -133,7 +134,7 @@ MODEL_LABELS = {
     "northcua-nano": "Northcua Nano 9B",
 }
 
-THINK_BUDGET = 4000            # Qwen3.6: ~90 s of thinking
+THINK_BUDGET = 16384           # Flagship Qwen 4 35B-A3B (~37 tok/s): stops early on simple prompts, full 16K headroom on complex work
 # Writing or fixing software from a chat app: 4000 was too little to trace a 1,600-line app (2026-11-07 replay: the
 # thinking hit the cap and the "fix" guessed a wrong cause). ~6 more minutes at most, only for coding requests.
 CODE_THINK_BUDGET = 16384
@@ -2011,8 +2012,8 @@ def decide(body, door):
             )
         )
         if is_pptx_session:
-            return "deep", f"coding agent ({bare}) bespoke PPTX -> Pro (45 tok/s, {AGENT_THINK_BUDGET} think cap)", True
-        return "think", f"coding agent ({bare}) -> Qwen3.8 + {AGENT_THINK_BUDGET} think cap", True
+            return "deep", f"coding agent ({bare}) bespoke PPTX -> Pro (Qwen 4, {AGENT_THINK_BUDGET} think cap)", True
+        return "think", f"coding agent ({bare}) -> Qwen 4 + {AGENT_THINK_BUDGET} think cap", True
     if door == "anthropic" and bare in ("think", "code", "auto") and _input_and_tools_tokens(body) > AGENT_PRO_OVERFLOW_TOKENS:
         return "deep", f"Claude Code ({bare}) > {AGENT_PRO_OVERFLOW_TOKENS // 1000}K -> Pro (256K)", True
     if bare in RETIRED_MODEL_REDIRECTS:
@@ -2103,17 +2104,17 @@ def decide(body, door):
         if _input_and_tools_tokens(body) > CHAT_CODE_OVERFLOW_TOKENS:
             tier, reason = "deep", "follow-up in a chat that holds code (>35K context) -> Pro (256K)"
         elif THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet):
-            tier, reason = "deep", "3D/simulation follow-up in a chat that holds code -> Pro (Qwen3.6)"
+            tier, reason = "deep", "3D/simulation follow-up in a chat that holds code -> Pro (Qwen 4)"
         else:
             tier = cached if cached in ("think", "deep") else "think"
             reason = f"follow-up in a chat that already holds code, stays on {tier}"
     elif door == "openai" and (THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet)):
         cinfo = classify_coding_with_lfm(text)
         tier = "deep"
-        reason = f"smart coding ({cinfo['domain']}, 3D/simulation) -> Pro (Qwen3.6); {cinfo['reason']}"
+        reason = f"smart coding ({cinfo['domain']}, 3D/simulation) -> Pro (Qwen 4); {cinfo['reason']}"
     elif DEEP_PHRASES.search(text):
         if door == "anthropic" or has_external_tools(body):
-            tier, reason = "think", "explicit phrase (coding agent -> Qwen3.8)"
+            tier, reason = "think", "explicit phrase (coding agent -> Qwen 4)"
         elif BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(text):
             cinfo = classify_coding_with_lfm(text)
             tier = "deep" if cinfo["domain"] == "3d_sim" else "think"
@@ -2137,7 +2138,7 @@ def decide(body, door):
                 label, reason = None, f"LFM unavailable ({e.__class__.__name__})"
         if label == "fast" and door == "anthropic" and has_tool_history(messages):
             tier = "think"
-            reason += "; session already uses tools, stays on Qwen3.8"
+            reason += "; session already uses tools, stays on Qwen 4"
         elif label == "fast":
             tier = "fast"
         elif door == "anthropic":
@@ -2147,11 +2148,11 @@ def decide(body, door):
             dom = cinfo["domain"]
             if dom == "3d_sim":
                 tier = "deep"
-                reason += f"; smart coding (3d_sim) -> Pro (Qwen3.6) [{cinfo['reason']}]"
+                reason += f"; smart coding (3d_sim) -> Pro (Qwen 4) [{cinfo['reason']}]"
             elif dom == "quick":
                 if is_loaded(lmstudio_models(), MODELS["code"]):
                     tier = "code"
-                    reason += f"; quick code Q&A -> Qwen3.8 (thinking off, already loaded) [{cinfo['reason']}]"
+                    reason += f"; quick code Q&A -> Qwen 4 (thinking off, already loaded) [{cinfo['reason']}]"
                 else:
                     tier = "fast"
                     reason += f"; quick code Q&A -> Flash GPU [{cinfo['reason']}]"
@@ -2160,10 +2161,10 @@ def decide(body, door):
                 reason += f"; smart coding (logic_ui >35K) -> Pro (256K) [{cinfo['reason']}]"
             else:
                 tier = "think"
-                reason += f"; smart coding (logic_ui) -> Coding / Planning (Qwen3.8) [{cinfo['reason']}]"
+                reason += f"; smart coding (logic_ui) -> Coding / Planning (Qwen 4) [{cinfo['reason']}]"
         elif label == "deep":
             tier = "deep"
-            reason += "; complex query -> Pro (Qwen3.6)"
+            reason += "; complex query -> Pro (Qwen 4)"
         else:   # labeller unavailable: the strong default
             tier = "think"
 
@@ -2179,10 +2180,10 @@ def decide(body, door):
     return tier, reason, False
 
 
-# Context windows set in each model's LM Studio config. An input that does not fit Qwen3.8 (64K) or Gemma (192K)
-# falls back to Pro (Qwen3.6, 256K) instead of failing with "exceeds the available context size".
+# Context windows set in each model's LM Studio config. An input that does not fit Gemma (192K) or Flash CPU (32K)
+# falls back to Pro (Qwen 4, 256K) instead of failing with "exceeds the available context size".
 SCREEN_MIN_MAX_TOKENS = 8192   # NorthCUA reasons in <think> before each tool call / answer (2048 cut off on O2 Try 3)
-CONTEXT_WINDOW = {"fast": 196608, "code": 65536, "think": 65536, "deep": 262144, "qwen4": 262144, "flash": 32768}
+CONTEXT_WINDOW = {"fast": 196608, "code": 262144, "think": 262144, "deep": 262144, "qwen4": 262144, "flash": 32768}
 REPLY_ROOM = {"fast": 2048, "code": 4096, "think": THINK_BUDGET + 4096, "deep": DEEP_BUDGET + 4096,
               "qwen4": DEEP_BUDGET + 4096, "screen": SCREEN_MIN_MAX_TOKENS, "flash": 2048}
 TOO_LONG_FALLBACK = {"fast": "deep", "code": "deep", "think": "deep", "screen": "deep", "flash": "fast"}
@@ -2191,7 +2192,7 @@ def _input_and_tools_tokens(body):
 
 
 def fit_context(body, tier, reason, forced=False):
-    """Only the hard window limit: requests exceeding 64K on Coding / Planning fall back to Pro (256K)."""
+    """Only the hard window limit: requests exceeding smaller tiers' context fall back to Pro (256K)."""
     if tier not in CONTEXT_WINDOW or tier not in TOO_LONG_FALLBACK:
         return tier, reason
     n = _input_and_tools_tokens(body)
@@ -2204,20 +2205,23 @@ def fit_context(body, tier, reason, forced=False):
 def plan(tier, models, door="anthropic"):
     """tier -> (model_id, thinking, budget or None, note). Falls back when a model is not installed."""
     if tier == "background":   # titles/summaries: whichever chat model is already in memory, no swap
-        for m in (MODELS["code"], MODELS["fast"], MODELS["deep"], MODELS["qwen4"]):
+        for m in (MODELS["deep"], MODELS["fast"], FALLBACK_FLAGSHIP_MODEL):
             if is_loaded(models, m):
                 return m, False, None, "uses the model already loaded"
         if door == "openai":   # Open WebUI: its chats mostly go to Gemma, so load that one
             return MODELS["fast"], False, None, "nothing loaded, using Gemma"
-        return MODELS["code"], False, None, "nothing loaded, using Qwen3.8"
-    if tier in ("code", "think") and not installed(models, MODELS["code"]):
-        return MODELS["deep"], True, THINK_BUDGET, f"{MODELS['code']} not installed, using Pro (Qwen3.6)"
-    if tier == "deep" and not installed(models, MODELS["deep"]):
-        return MODELS["code"], True, THINK_BUDGET, "Pro (Qwen3.6) not installed, using Coding / Planning (Qwen3.8)"
-    if tier == "qwen4" and not installed(models, MODELS["qwen4"]):
-        return MODELS["deep"], True, DEEP_BUDGET, "Qwen 4 not installed, using Pro (Qwen3.6)"
+        return MODELS["code"], False, None, "nothing loaded, using Qwen 4"
+    if tier in ("code", "think", "deep", "qwen4") and not installed(models, MODELS[tier if tier in MODELS else "code"]):
+        if installed(models, FALLBACK_FLAGSHIP_MODEL):
+            return (
+                FALLBACK_FLAGSHIP_MODEL,
+                tier != "code",
+                None if tier == "code" else DEEP_BUDGET,
+                f"{MODELS['deep']} not installed, using fallback {FALLBACK_FLAGSHIP_MODEL}",
+            )
+        return MODELS["fast"], False, None, f"{MODELS['deep']} not installed, using Flash (GPU)"
     if tier in ("3d", "screen", "fast") and not installed(models, MODELS[tier]):
-        return MODELS["code"], tier == "3d", None, f"{MODELS[tier]} not installed, using Qwen3.8"
+        return MODELS["deep"], tier == "3d", None, f"{MODELS[tier]} not installed, using Qwen 4"
     if tier == "flash" and not installed(models, FLASH_MODEL):
         return MODELS["fast"], False, None, f"{FLASH_MODEL} not installed, using Flash (GPU)"
     return {
@@ -2306,7 +2310,7 @@ def prepare_openai(body, tier, model, thinking):
         for k in ("max_tokens", "max_completion_tokens"):
             if body.get(k):
                 body[k] = min(int(body[k]), room)
-    if model == FLASH_MODEL:
+    if model == FLASH_MODEL or (model == MODELS["deep"] and not thinking):
         for k, v in FLASH_SAMPLING.items():
             body.setdefault(k, v)
 

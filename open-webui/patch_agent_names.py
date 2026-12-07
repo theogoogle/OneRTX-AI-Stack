@@ -40,7 +40,7 @@ META_REPLACEMENT = (
 )
 DESC_LINE = (
     "Autonomous coding agent: edits files in AI\\projects, runs commands & 3D scene tool "
-    "(Qwen 3.8 27B + Pro 256K overflow, 8K think cap)"
+    "(Qwen 4 35B-A3B, 262K ctx, 8K think cap)"
 )
 HELPER = f'''
 {MARKER} (AI\\open-webui\\patch_agent_names.py)
@@ -307,14 +307,18 @@ def patch_discovery(pkg: Path) -> None:
     nl = "\r\n" if "\r\n" in raw else "\n"
     src = raw.replace("\r\n", "\n")
 
-    old_desc = "'Autonomous coding agent: edits files in AI\\projects, runs commands & 3D scene tool (Qwen 3.8 27B, 64K)'"
+    old_descs = (
+        "'Autonomous coding agent: edits files in AI\\projects, runs commands & 3D scene tool (Qwen 3.8 27B, 64K)'",
+        repr("Autonomous coding agent: edits files in AI\\projects, runs commands & 3D scene tool (Qwen 3.8 27B + Pro 256K overflow, 8K think cap)"),
+    )
     new_desc = repr(DESC_LINE)
 
     if MARKER in src:
         updated = False
-        if old_desc in src:
-            src = src.replace(old_desc, new_desc)
-            updated = True
+        for old_desc in old_descs:
+            if old_desc in src and old_desc != new_desc:
+                src = src.replace(old_desc, new_desc)
+                updated = True
         if META_TARGET in src and "'description': AGENT_DESCRIPTIONS" not in src:
             src = src.replace(META_TARGET, META_REPLACEMENT, 1)
             updated = True

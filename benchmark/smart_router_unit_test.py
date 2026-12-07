@@ -802,13 +802,25 @@ def test_coding_agent_tools_never_stripped_by_custom_tool_router():
 
 
 def test_deep_budget_16k_and_buffered_tool_toks_guard():
-    """Pro/Qwen4 chat tier gets 16384 thinking budget and _build_usage_stats rejects 0.05s buffered tool spikes."""
-    assert router.DEEP_BUDGET == 16384
-    models = {router.MODELS["deep"]: {}, router.MODELS["qwen4"]: {}, router.MODELS["code"]: {}}
+    """Flagship Qwen 4 tiers get 16384 thinking budget, 256K ctx, retired 3.8 redirect, fallback to 3.6, and buffered tool tok/s guard."""
+    assert router.DEEP_BUDGET == 16384 and router.THINK_BUDGET == 16384
+    assert router.MODELS["code"] == "qwen4-35b-a3b" and router.MODELS["deep"] == "qwen4-35b-a3b"
+    assert router.CONTEXT_WINDOW["think"] == 262144 and router.CONTEXT_WINDOW["deep"] == 262144
+    models = {router.MODELS["deep"]: {}, router.FALLBACK_FLAGSHIP_MODEL: {}, router.MODELS["fast"]: {}}
     m_q4, th_q4, b_q4, _ = router.plan("qwen4", models)
-    assert m_q4 == router.MODELS["qwen4"] and th_q4 is True and b_q4 == 16384
+    assert m_q4 == "qwen4-35b-a3b" and th_q4 is True and b_q4 == 16384
     m_dp, th_dp, b_dp, _ = router.plan("deep", models)
-    assert m_dp == router.MODELS["deep"] and th_dp is True and b_dp == 16384
+    assert m_dp == "qwen4-35b-a3b" and th_dp is True and b_dp == 16384
+    m_th, th_th, b_th, _ = router.plan("think", models)
+    assert m_th == "qwen4-35b-a3b" and th_th is True and b_th == 16384
+
+    # Retired Qwen 3.8 model names cleanly redirect to think (Qwen 4)
+    r_tier, r_why, r_forced = router.decide({"model": "qwen3.8-27b-gsq-rco", "messages": [{"role": "user", "content": "hi"}]}, "openai")
+    assert r_tier == "think" and r_forced is True and "redirected retired" in r_why
+
+    # Graceful fallback to Qwen 3.6 if Qwen 4 is ever missing from LM Studio
+    m_fb, th_fb, b_fb, note_fb = router.plan("deep", {router.FALLBACK_FLAGSHIP_MODEL: {}, router.MODELS["fast"]: {}})
+    assert m_fb == router.FALLBACK_FLAGSHIP_MODEL and th_fb is True and b_fb == 16384 and "fallback" in note_fb
 
     now = router.time.time()
     # Buffered Anthropic tool_use turn: 2907 tokens over 80s wall time, emitted in final 0.05s

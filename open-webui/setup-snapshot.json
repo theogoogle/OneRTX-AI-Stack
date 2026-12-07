@@ -104,7 +104,7 @@
       "meta": {
         "profile_image_url": null,
         "background_image_url": null,
-        "description": "Deep reasoning, analysis & long documents up to 256K tokens (Qwen 3.6 35B)",
+        "description": "Flagship reasoning, analysis, vision & long documents up to 256K tokens (Qwen 4 35B-A3B, 16K think cap)",
         "i18n": null,
         "capabilities": null,
         "knowledge": null,
@@ -554,12 +554,12 @@
     {
       "id": "qwen3.8-27b-gsq-rco",
       "base_model_id": null,
-      "name": "Qwen 3.8 27B (IQ3_S)",
+      "name": "Qwen 3.8 27B (retired)",
       "params": {},
       "meta": {
         "profile_image_url": null,
         "background_image_url": null,
-        "description": null,
+        "description": "Retired; redirects to Coding / Planning (Qwen 4)",
         "i18n": null,
         "capabilities": null,
         "knowledge": null,
@@ -573,19 +573,19 @@
     {
       "id": "qwen4",
       "base_model_id": null,
-      "name": "🧪 Qwen 4 (Trial)",
+      "name": "🧠 Pro (Qwen 4 alias)",
       "params": {},
       "meta": {
         "profile_image_url": null,
         "background_image_url": null,
-        "description": "Trial: Qwen 4 35B-A3B MoE (Unsloth UD-Q4_K_XL + BF16 vision, 256K ctx) — test side-by-side alongside Pro",
+        "description": "Hidden compatibility alias for Pro (Qwen 4 35B-A3B)",
         "i18n": null,
         "capabilities": null,
         "knowledge": null,
         "subagents": null,
         "voice": null,
         "voice_avatar": null,
-        "hidden": false,
+        "hidden": true,
         "toolIds": [
           "generate_slides",
           "google_workspace",
@@ -663,7 +663,7 @@
       "meta": {
         "profile_image_url": null,
         "background_image_url": null,
-        "description": "Writes complete code & architecture plans directly in chat (Qwen 3.8 27B, 64K)",
+        "description": "Writes complete code & architecture plans directly in chat (Qwen 4 35B-A3B, 256K ctx, 16K think cap)",
         "i18n": null,
         "capabilities": null,
         "knowledge": null,
@@ -956,7 +956,6 @@
       "fast",
       "flash",
       "deep",
-      "qwen4",
       "think",
       "voice",
       "qwen3.5-4b-3d-coder",
@@ -964,7 +963,6 @@
       "lfm3-1.7b",
       "qwen3.5-4b",
       "qwen3.6-35b-a3b",
-      "qwen3.8-27b-gsq-rco",
       "qwen4-35b-a3b"
     ],
     "ui.prompt_suggestions": null,
