@@ -384,10 +384,11 @@ def vision_critique_slides(slide_pngs: list[Path]) -> str:
         content.append({"type": "image_url", "image_url": {"url": _encode_png_for_vision(png)}})
 
     body = {
-        "model": "fast",
+        "model": "deep",
         "stream": False,
         "temperature": 0.2,
-        "max_tokens": 1200,
+        "max_tokens": 2048,
+        "_internal_vision_qa": True,
         "messages": [{"role": "user", "content": content}],
     }
     conn = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=180)
@@ -500,7 +501,7 @@ def tool_inspect_pptx_visually(args: dict) -> str:
             f"  - Slide {s['slide']}: {s['shapes']} shapes, {s['chars']} chars, "
             f"visual={'yes' if s['has_visual'] else 'no'}, min_font={s['min_font_pt']} pt"
         )
-    lines.extend(["", "### Local Vision QA Critique (Gemma 4 Vision)", critique])
+    lines.extend(["", "### Local Vision QA Critique (Qwen 4 Vision)", critique])
     log(f"inspect_pptx_visually: {pptx_path.name} -> {len(audit['issues'])} geo issues, {secs}s")
     return "\n".join(lines)
 

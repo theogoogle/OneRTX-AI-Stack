@@ -8,11 +8,11 @@ Flow:
        - Google Calendar 7d + 28d, Gmail full threads + replies, Google Sheets Memory Tracker (OAuth 2.0)
        - Live kid-friendly news, local family events & membership heritage outings (Tavily via web_search.py)
        - Private standing family rules (family.md + ideas.md on Mon-Thu)
-  3. Author edition JSON locally on Pro (deep = qwen3.6-35b-a3b + thinking, 256K ctx).
+  3. Author edition JSON locally on Pro (deep = qwen4-35b-a3b + thinking, 262K ctx).
   4. Deterministically lock Met Office weather/dates/ages + run strict audit (schema, dates, dedupe, privacy, no [1]).
      If any issue is found -> 1 automatic surgical repair pass on Pro.
   5. Render 1-page broadsheet PDF + 2x PNG preview via build_broadsheet.js (Playwright Chromium).
-  6. Run Gemma 4 Vision QA (fast = gemma-4-12b-it-qat) on the rendered PNG + check column balance (<220px spread).
+  6. Run native Qwen 4 Vision QA (deep = qwen4-35b-a3b, zero GPU swap, 1K think cap) on the rendered PNG + check column balance (<220px spread).
      If imbalanced or Vision QA flags FIX -> 1 surgical layout-polish pass on Pro + re-render (keep only if better).
   7. Save edition JSON, HTML, PDF, PNG, email body MD; append Around Town to Memory Sheet; create/update Gmail Draft.
 """
@@ -69,19 +69,19 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary before
   "date_long": "Weekday D Month YYYY",
   "edition_label": "Weekly edition" | "Weekend edition",
   "week_title": "The week ahead" | "The weekend ahead",
-  "lede": "One vivid, warm 1-2 sentence broadsheet lede summarizing the weather outlook (with today's 8 am + high), headline family/school plans, and horizon.",
+  "lede": "One vivid, tight 1-2 sentence broadsheet lede (<= 38 words) summarizing today's 8 am + high weather, headline family/school plans, and horizon.",
   "weather": { "high": "...", "summary": "...", "at8": "...", "rain": "...", "sunrise": "...", "sunset": "...", "tomorrow": "..." },
   "week": [
-    { "day": "MON", "num": "7", "text": "Concise factual events for that day; use **bold** sparingly for emphasis.", "pickup": "optional weekday pickup string (omit on SAT/SUN)" }
+    { "day": "MON", "num": "7", "text": "Tight 1-2 short factual sentences (<= 22 words; weekend Sat/Sun with Suggestion <= 32 words); use **bold** sparingly.", "pickup": "optional weekday pickup string (omit on SAT/SUN)" }
   ],
   "school_desk": [
-    { "title": "Short crisp headline", "text": "2-3 concrete sentences synthesized from actual school/nursery emails (tests, homework, trips, teacher notes, dates)." }
+    { "title": "Short crisp headline", "text": "1-2 crisp sentences (<= 34 words) synthesized from actual school/nursery emails (tests, homework, trips, teacher notes, dates)." }
   ],
   "kids": [
-    { "name": "Exact child name", "tag": "Exact tag from metoffice.children", "text": "2-3 high-signal sentences for this child (tests, milestones, teacher notes, parties, countdowns). ZERO filler!" }
+    { "name": "Exact child name", "tag": "Exact tag from metoffice.children", "text": "2 crisp high-signal sentences (<= 38 words) for this child (tests, milestones, teacher notes, parties, countdowns). ZERO filler!" }
   ],
   "watch": [
-    { "lead": "Short plain-text lead (NO ** stars):", "text": "Actionable parent checklist item: unpaid/overdue/upcoming bills (ONLY if NOT confirmed paid in thread replies!), missed forms/surveys, RSVP/cancellation deadlines, gifts to buy, schedule squeezes." }
+    { "lead": "Short plain-text lead (NO ** stars):", "text": "1 concise actionable sentence (<= 26 words); aim for 4-5 highest-priority items (unpaid/overdue/upcoming bills ONLY if NOT confirmed paid in thread replies, missed forms, deadlines, gifts)." }
   ],
   "school_run": null | {
     "note": "One short line summarizing morning drop-offs.",
@@ -89,18 +89,18 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary before
   },
   "coming_up_note": "Birthdays, parties and key dates, next 4 weeks.",
   "coming_up": [
-    { "day": "SAT", "num": "12", "when": "In 5 days", "text": "Short high-signal event from the 28-day calendar/emails (use exact weekday and date_short from the calendar data — never guess weekdays!)." }
+    { "day": "SAT", "num": "12", "when": "In 5 days", "text": "One tight line (<= 14 words) for a high-signal event from the 28-day calendar/emails (use exact weekday and date_short — never guess weekdays!)." }
   ],
   "talk": [
-    "Playful, curious table-talk question 1 (tied to this edition's kid news, school topics, or child interests).",
-    "Question 2.",
-    "Question 3."
+    "Short playful table-talk question 1 (<= 20 words, tied to this edition's kid news, school topics, or child interests).",
+    "Question 2 (<= 20 words).",
+    "Question 3 (<= 20 words)."
   ],
   "news": [
-    { "title": "Crisp upbeat headline", "text": "2-3 clear, engaging kid-friendly sentences strictly grounded in the live kid_news research.", "source": "Publication / institution name" }
+    { "title": "Crisp upbeat headline", "text": "2 vivid, kid-friendly sentences (<= 42 words) strictly grounded in the live kid_news research.", "source": "Publication / institution name" }
   ],
   "town": [
-    { "title": "Venue / Event name", "text": "2-3 lively sentences tailored to the children's ages. MUST state exact run dates or verified seasonal opening schedule from live research (never invent opening days; if exact winter hours weren't in search snippets, note seasonal winter schedule & free entry with membership).", "where": "Venue · Neighbourhood / Postcode (for membership property, write the exact membership name with NO angle brackets, e.g. 'Heritage Pass · Historic District')" }
+    { "title": "Venue / Event name", "text": "2 lively sentences (<= 44 words) tailored to the children's ages. MUST state exact run dates or verified seasonal opening schedule from live research (never invent opening days; if exact winter hours weren't in search snippets, note seasonal winter schedule & free entry with membership).", "where": "Venue · Neighbourhood / Postcode (for membership property, write the exact membership name with NO angle brackets, e.g. 'Heritage Pass · Historic District')" }
   ],
   "next_edition": "Friday, 7:45 am"
 }
@@ -117,7 +117,7 @@ NON-NEGOTIABLE EDITORIAL RULES:
    - NEVER suggest banned outings (e.g. London blue plaques).
    - NEVER repeat any venue listed in Memory Sheet `excluded_permanent` (Attended/Skip) or `excluded_recent_14d`.
    - EVERY single `town` item MUST state in `text` when it runs or its seasonal opening schedule.
-6. CLEAN BROADSHEET PROSE: Zero `[1]` / `[2]` citation brackets anywhere, zero raw `**` inside `watch[].lead`, and keep `coming_up_note` as the short 1-line subtitle `"Birthdays, parties and key dates, next 4 weeks."` (never list events inside `coming_up_note`). Keep all 3 columns well-proportioned so the 1-page broadsheet looks balanced."""
+6. CLEAN BROADSHEET PROSE & A4 READING SIZE: Zero `[1]` / `[2]` citation brackets anywhere, zero raw `**` inside `watch[].lead`, and keep `coming_up_note` as the short 1-line subtitle `"Birthdays, parties and key dates, next 4 weeks."` (never list events inside `coming_up_note`). Keep total text crisp and punchy (~800–980 words across the whole sheet; avoid repeating the same details verbatim across `week`, `kids`, `school_desk`, and `watch`) so all 3 columns balance cleanly and the single-page A4 printout stays at a comfortable ~7.2 pt reading size."""
 
 VISION_QA_PROMPT = """You are a newspaper art director inspecting a rendered 1-page broadsheet PNG ("The Family Table").
 Check these 4 things strictly:
@@ -560,7 +560,7 @@ def _ask_pro_json(system_prompt: str, user_prompt: str, temperature: float = 0.4
 
 
 def _prepare_vision_image_b64(png_path: Path) -> str:
-    """Resize tall broadsheet PNG cleanly for Gemma 4 Vision QA (~1100px wide PNG) so text stays crisp."""
+    """Resize tall broadsheet PNG cleanly for native Qwen 4 Vision QA (~1100px wide JPEG) so text stays crisp."""
     try:
         from PIL import Image  # type: ignore
 
@@ -582,11 +582,11 @@ def run_vision_qa(png_path: Path, render_info: dict[str, Any]) -> dict[str, Any]
     spread = render_info.get("spread")
     meta_note = f"Measured render geometry: total height {render_info.get('height')}px, column heights {cols}, spread {spread}px (target < 220px)."
     payload = {
-        "model": "fast",
+        "model": "deep",
         "temperature": 0.1,
-        "max_tokens": 500,
+        "max_tokens": 2048,
         "stream": True,
-        "_internal_family_table": True,
+        "_internal_vision_qa": True,
         "messages": [
             {
                 "role": "user",
@@ -1052,12 +1052,12 @@ def run_pipeline(
         edition_path, out_dir, cfg_file, print_a4=render_print_copy, print_bg=print_bg
     )
 
-    # Gemma 4 Vision QA + optional 1-turn balance polish
+    # Native Qwen 4 Vision QA (no GPU swap) + optional 1-turn balance polish
     vision_qa: dict[str, Any] | None = None
     polished_layout = False
     png_path = Path(render_info["preview"]) if render_info.get("preview") else None
     if enable_vision_qa and png_path and png_path.is_file():
-        _emit_progress(progress_cb, "👁️ Running Gemma 4 Vision QA on rendered broadsheet…")
+        _emit_progress(progress_cb, "👁️ Running Qwen 4 Vision QA (no-swap) on rendered broadsheet…")
         try:
             vision_qa = run_vision_qa(png_path, render_info)
         except Exception as e:
@@ -1073,7 +1073,7 @@ def run_pipeline(
         polish_prompt = (
             "The rendered 1-page broadsheet needs a small layout polish.\n"
             f"Measured column pixel heights [Col1, Col2, Col3]: {cols} (spread: {spread}px; target < 220px).\n"
-            + (f"Gemma 4 Art-Director QA:\n{vision_qa.get('critique')}\n\n" if vision_qa else "")
+            + (f"Art-Director Vision QA:\n{vision_qa.get('critique')}\n\n" if vision_qa else "")
             + "Make minimal, surgical edits (e.g. tighten 1-2 verbose items in the tallest column, or enrich/clean formatting in the shortest column) "
             "WITHOUT hallucinating any facts, dropping mandatory run dates, or violating privacy rules.\n"
             "Return ONLY the complete updated JSON object.\n\n"

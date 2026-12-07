@@ -802,11 +802,11 @@ def test_coding_agent_tools_never_stripped_by_custom_tool_router():
 
 
 def test_deep_budget_16k_and_buffered_tool_toks_guard():
-    """Flagship Qwen 4 tiers get 16384 thinking budget, 256K ctx, retired 3.8 redirect, fallback to 3.6, and buffered tool tok/s guard."""
+    """Flagship Qwen 4 tiers get 16384 thinking budget, 256K ctx, retired 3.8/3.6 redirects, fallback to Flash GPU, and buffered tool tok/s guard."""
     assert router.DEEP_BUDGET == 16384 and router.THINK_BUDGET == 16384
     assert router.MODELS["code"] == "qwen4-35b-a3b" and router.MODELS["deep"] == "qwen4-35b-a3b"
     assert router.CONTEXT_WINDOW["think"] == 262144 and router.CONTEXT_WINDOW["deep"] == 262144
-    models = {router.MODELS["deep"]: {}, router.FALLBACK_FLAGSHIP_MODEL: {}, router.MODELS["fast"]: {}}
+    models = {router.MODELS["deep"]: {}, router.MODELS["fast"]: {}}
     m_q4, th_q4, b_q4, _ = router.plan("qwen4", models)
     assert m_q4 == "qwen4-35b-a3b" and th_q4 is True and b_q4 == 16384
     m_dp, th_dp, b_dp, _ = router.plan("deep", models)
@@ -814,13 +814,15 @@ def test_deep_budget_16k_and_buffered_tool_toks_guard():
     m_th, th_th, b_th, _ = router.plan("think", models)
     assert m_th == "qwen4-35b-a3b" and th_th is True and b_th == 16384
 
-    # Retired Qwen 3.8 model names cleanly redirect to think (Qwen 4)
+    # Retired Qwen 3.8 and Qwen 3.6 model names cleanly redirect to Qwen 4 tiers
     r_tier, r_why, r_forced = router.decide({"model": "qwen3.8-27b-gsq-rco", "messages": [{"role": "user", "content": "hi"}]}, "openai")
     assert r_tier == "think" and r_forced is True and "redirected retired" in r_why
+    r36_tier, r36_why, r36_forced = router.decide({"model": "qwen3.6-35b-a3b", "messages": [{"role": "user", "content": "hi"}]}, "openai")
+    assert r36_tier == "deep" and r36_forced is True and "redirected retired" in r36_why
 
-    # Graceful fallback to Qwen 3.6 if Qwen 4 is ever missing from LM Studio
-    m_fb, th_fb, b_fb, note_fb = router.plan("deep", {router.FALLBACK_FLAGSHIP_MODEL: {}, router.MODELS["fast"]: {}})
-    assert m_fb == router.FALLBACK_FLAGSHIP_MODEL and th_fb is True and b_fb == 16384 and "fallback" in note_fb
+    # Graceful fallback to Flash (GPU) if Qwen 4 is ever missing from LM Studio
+    m_fb, th_fb, b_fb, note_fb = router.plan("deep", {router.MODELS["fast"]: {}})
+    assert m_fb == router.MODELS["fast"] and th_fb is False and b_fb is None and "not installed" in note_fb
 
     now = router.time.time()
     # Buffered Anthropic tool_use turn: 2907 tokens over 80s wall time, emitted in final 0.05s
@@ -833,6 +835,70 @@ def test_deep_budget_16k_and_buffered_tool_toks_guard():
     entry_fast = {}
     router._build_usage_stats(1000, 1100, now - 12.0, now - 10.0, entry_fast)
     assert 105.0 <= entry_fast["tok_s"] <= 115.0, f"expected ~110 tok/s preserved, got {entry_fast}"
+
+
+def test_warm_stay_qwen4_and_vision_qa_budget():
+    """Smart everyday chats stay on warm Qwen 4 (non-thinking) with zero swap, while cold/forced fast uses Gemma 4; _internal_vision_qa gets 1024 cap."""
+    from unittest.mock import patch
+
+    # 1. Non-thinking Qwen 4 gets official FLASH_SAMPLING and reasoning_effort='none'
+    b_nt = {"model": "fast", "messages": [{"role": "user", "content": "Capital of Japan?"}]}
+    router.prepare_openai(b_nt, "fast", router.MODELS["deep"], False)
+    assert b_nt["model"] == router.MODELS["deep"] and b_nt["reasoning_effort"] == "none"
+    assert b_nt["temperature"] == 0.7 and b_nt["top_p"] == 0.8 and b_nt["presence_penalty"] == 1.5
+
+    # 2. _internal_vision_qa skips web search and coding briefs
+    vqa_body = {"model": "deep", "_internal_vision_qa": True, "messages": [{"role": "user", "content": "Inspect image"}]}
+    assert router.add_live_info(vqa_body, "openai", "deep", "forced", router.MODELS["deep"], {}) is None
+    ent_vqa = {"reason": "forced by model name"}
+    router.Handler._coding_brief(vqa_body, "deep", ent_vqa)
+    assert "brief" not in ent_vqa
+
+    # 3. Warm-stay vs cold-start dispatch in _route()
+    captured = []
+    class _SpyHandler(router.Handler):
+        def __init__(self):
+            self.headers = {}
+            self._sse_started = False
+        def _is_openwebui_stream(self, door, body):
+            return False
+        def _dispatch(self, path, door, body, tier, model, thinking, budget, models, entry):
+            captured.append((tier, model, thinking, budget, entry["swap"], entry["reason"]))
+
+    # Qwen 4 already loaded -> auto everyday question stays warm on Qwen 4 (thinking=False, swap=False)
+    warm_models = {router.MODELS["deep"]: "loaded", router.MODELS["fast"]: "not-loaded"}
+    with patch.object(router, "decide", return_value=("fast", "LFM said 'fast'", False)), \
+         patch.object(router, "lmstudio_models", return_value=warm_models), \
+         patch.object(router, "add_live_info", return_value=None), \
+         patch.object(router, "gpu_busy_with", return_value=None):
+        _SpyHandler()._route("/v1/chat/completions", "openai", {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+    assert captured[-1][:5] == ("fast", router.MODELS["deep"], False, None, False), captured[-1]
+    assert "warm-stay on Qwen 4" in captured[-1][5]
+
+    # Cold GPU (neither loaded) -> auto everyday question uses Gemma 4
+    cold_models = {router.MODELS["deep"]: "not-loaded", router.MODELS["fast"]: "not-loaded"}
+    with patch.object(router, "decide", return_value=("fast", "LFM said 'fast'", False)), \
+         patch.object(router, "lmstudio_models", return_value=cold_models), \
+         patch.object(router, "add_live_info", return_value=None), \
+         patch.object(router, "gpu_busy_with", return_value=None):
+        _SpyHandler()._route("/v1/chat/completions", "openai", {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+    assert captured[-1][:4] == ("fast", router.MODELS["fast"], False, None), captured[-1]
+
+    # Forced fast -> always uses Gemma 4 even when Qwen 4 is loaded
+    with patch.object(router, "decide", return_value=("fast", "forced by model name", True)), \
+         patch.object(router, "lmstudio_models", return_value=warm_models), \
+         patch.object(router, "add_live_info", return_value=None), \
+         patch.object(router, "gpu_busy_with", return_value=None):
+        _SpyHandler()._route("/v1/chat/completions", "openai", {"model": "fast", "messages": [{"role": "user", "content": "hi"}]})
+    assert captured[-1][:4] == ("fast", router.MODELS["fast"], False, None), captured[-1]
+
+    # _internal_vision_qa on deep -> stays on Qwen 4 with 1024 thinking budget, swap=False
+    with patch.object(router, "decide", return_value=("deep", "forced by model name", True)), \
+         patch.object(router, "lmstudio_models", return_value=warm_models), \
+         patch.object(router, "add_live_info", return_value=None), \
+         patch.object(router, "gpu_busy_with", return_value=None):
+        _SpyHandler()._route("/v1/chat/completions", "openai", {"model": "deep", "_internal_vision_qa": True, "messages": [{"role": "user", "content": "inspect"}]})
+    assert captured[-1][:5] == ("deep", router.MODELS["deep"], True, router.VISION_QA_THINK_BUDGET, False), captured[-1]
 
 
 def main():
@@ -851,6 +917,7 @@ def main():
         test_post_image_turn2_and_single_file_html_routing,
         test_coding_agent_tools_never_stripped_by_custom_tool_router,
         test_deep_budget_16k_and_buffered_tool_toks_guard,
+        test_warm_stay_qwen4_and_vision_qa_budget,
     ]
     for fn in tests:
         fn()

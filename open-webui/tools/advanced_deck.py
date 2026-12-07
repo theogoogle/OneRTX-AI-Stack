@@ -1,7 +1,7 @@
 """
 title: Advanced Deck
 author: Local AI Stack
-description: Build a bespoke agency-grade editable PowerPoint (.pptx) with live news research, custom 300-DPI matplotlib charts, LibreOffice PNG rendering, Gemma 4 Vision QA, and an automatic visual polish pass.
+description: Build a bespoke agency-grade editable PowerPoint (.pptx) with live news research, custom 300-DPI matplotlib charts, LibreOffice PNG rendering, Qwen 4 Vision QA, and an automatic visual polish pass.
 version: 1.0.0
 license: MIT
 """
@@ -1577,7 +1577,7 @@ class Tools:
     class Valves(BaseModel):
         enable_vision_qa: bool = Field(
             default=True,
-            description="Render every slide via LibreOffice and run Gemma 4 Vision QA.",
+            description="Render every slide via LibreOffice and run Qwen 4 Vision QA (no-swap).",
         )
         enable_auto_polish: bool = Field(
             default=True,
@@ -1618,7 +1618,7 @@ class Tools:
         __model__: Any = None,
         __metadata__: Optional[dict] = None,
     ) -> str:
-        """Build a bespoke, agency-grade editable PowerPoint (.pptx) with live research, topic-matched visuals (300-DPI matplotlib charts OR verified editorial photography + color swatches), LibreOffice PNG rendering, Gemma 4 Vision QA, and an automatic visual polish pass.
+        """Build a bespoke, agency-grade editable PowerPoint (.pptx) with live research, topic-matched visuals (300-DPI matplotlib charts OR verified editorial photography + color swatches), LibreOffice PNG rendering, Qwen 4 Vision QA, and an automatic visual polish pass.
 
         :param topic: Clear description of the presentation topic, angle, and key points to cover.
         :param slide_count: Exact number of slides requested by the user (3 to 15), or 0 / omitted to let the tool pick the natural deck length (typically 7 slides, 5 for a brief overview, 8 for a deep dive).

@@ -84,7 +84,6 @@ MODELS = {
     "screen": "northcua-nano",
     "flash": "qwen3.5-4b",            # unsloth Qwen3.5-4B UD-Q4_K_XL, CPU only, always loaded (2026-11-07)
 }
-FALLBACK_FLAGSHIP_MODEL = "qwen3.6-35b-a3b"
 ROUTER_MODEL = "lfm3-1.7b"
 FLASH_MODEL = MODELS["flash"]
 SEMANTIC_ROUTER_MODEL = FLASH_MODEL   # benchmarked 100.0% (vs 84.0% on lfm3-1.7b) on EN/FR dynamic tool + tier routing
@@ -92,7 +91,6 @@ SEMANTIC_ROUTER_MODEL = FLASH_MODEL   # benchmarked 100.0% (vs 84.0% on lfm3-1.7
 RAW_MODEL_TIER = {
     MODELS["deep"]: "deep",
     "qwen4-35b-a3b@q4_k_xl": "deep",
-    FALLBACK_FLAGSHIP_MODEL: "deep",
     MODELS["fast"]: "fast",
     "unsloth/gemma-4-12b-it-qat": "fast",
     "gemma-4-12b-it-qat": "fast",
@@ -102,6 +100,8 @@ RETIRED_MODEL_REDIRECTS = {
     "google/gemma-4-12b-qat": "fast",
     "qwen3.8-27b-gsq-rco": "think",
     "qwen3.8-27b-gsq-rco@iq3_s": "think",
+    "qwen3.6-35b-a3b": "deep",
+    "qwen3.6-35b-a3b@q4_k_s": "deep",
 }
 CPU_MODELS = {ROUTER_MODEL, FLASH_MODEL}     # never on the GPU: no swap guard, no waiting
 # Qwen3.5 model card, instruct (non-thinking) mode for general tasks
@@ -253,6 +253,7 @@ ADVANCED_DECK_SYSTEM = (
 )
 FAMILY_TABLE_TOOLS = {"generate_family_table"}
 FAMILY_TABLE_THINK_BUDGET = 8192
+VISION_QA_THINK_BUDGET = 1024
 FAMILY_TABLE_SYSTEM = (
     "Family Table tool rule: The user explicitly enabled `The Family Table` tool. Call `generate_family_table` ONCE "
     "immediately with `target_date` ('auto', 'today', 'tomorrow', or 'YYYY-MM-DD' if specified), `create_draft` "
@@ -1746,7 +1747,7 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
     force = door == "openai" and "search_web" in tool_names(body)     # Open WebUI's Web Search switch is on
     if tier not in ("fast", "think", "deep", "qwen4", "flash") or "uses tools" in reason:
         return None
-    if body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals"):
+    if body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_vision_qa") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals"):
         return None
     if door == "openai" and ((ADVANCED_DECK_TOOLS | FAMILY_TABLE_TOOLS) & tool_names(body)):
         return None   # tool runs its own live search/data pipeline internally
@@ -2205,20 +2206,13 @@ def fit_context(body, tier, reason, forced=False):
 def plan(tier, models, door="anthropic"):
     """tier -> (model_id, thinking, budget or None, note). Falls back when a model is not installed."""
     if tier == "background":   # titles/summaries: whichever chat model is already in memory, no swap
-        for m in (MODELS["deep"], MODELS["fast"], FALLBACK_FLAGSHIP_MODEL):
+        for m in (MODELS["deep"], MODELS["fast"]):
             if is_loaded(models, m):
                 return m, False, None, "uses the model already loaded"
         if door == "openai":   # Open WebUI: its chats mostly go to Gemma, so load that one
             return MODELS["fast"], False, None, "nothing loaded, using Gemma"
         return MODELS["code"], False, None, "nothing loaded, using Qwen 4"
     if tier in ("code", "think", "deep", "qwen4") and not installed(models, MODELS[tier if tier in MODELS else "code"]):
-        if installed(models, FALLBACK_FLAGSHIP_MODEL):
-            return (
-                FALLBACK_FLAGSHIP_MODEL,
-                tier != "code",
-                None if tier == "code" else DEEP_BUDGET,
-                f"{MODELS['deep']} not installed, using fallback {FALLBACK_FLAGSHIP_MODEL}",
-            )
         return MODELS["fast"], False, None, f"{MODELS['deep']} not installed, using Flash (GPU)"
     if tier in ("3d", "screen", "fast") and not installed(models, MODELS[tier]):
         return MODELS["deep"], tier == "3d", None, f"{MODELS[tier]} not installed, using Qwen 4"
@@ -2704,6 +2698,7 @@ class Handler(BaseHTTPRequestHandler):
             body.get("_internal_repair")
             or body.get("_internal_scene3d")
             or body.get("_internal_family_table")
+            or body.get("_internal_vision_qa")
             or body.get("_internal_deep_research")
             or body.get("_internal_smart_visuals")
             or has_external_tools(body)
@@ -2899,8 +2894,8 @@ class Handler(BaseHTTPRequestHandler):
             # a fix or change to the scene it wrote: the 3D coder only learned to build a scene in one go (it looped
             # trying to count lines, 2026-11-07 23:45); Coding / Planning (Qwen3.8 + thinking) does edits and debugging
             tier, forced = "think", True
-            reason = "3D coder / 3D scene follow-up in a chat that already holds code: Coding / Planning (Qwen3.8)"
-            notice = ("> 🔧 **Fixes and changes go to Coding / Planning (Qwen 3.8)**: the 3D coder is trained to build "
+            reason = "3D coder / 3D scene follow-up in a chat that already holds code: Coding / Planning (Qwen 4)"
+            notice = ("> 🔧 **Fixes and changes go to Coding / Planning (Qwen 4)**: the 3D coder is trained to build "
                       "a new scene in one go, not to debug or edit one. For a brand-new scene, start a new chat.\n\n")
         if tier is None:
             target = str(body.get("model") or "")
@@ -2913,6 +2908,20 @@ class Handler(BaseHTTPRequestHandler):
         tier, reason = fit_context(body, tier, reason, forced)
         models = lmstudio_models()
         model, thinking, budget, note = plan(tier, models, door)
+        if (
+            door == "openai"
+            and tier == "fast"
+            and not forced
+            and model == MODELS["fast"]
+            and not has_image_gen_intent(body)
+            and not (IMAGE_GEN_TOOLS & tool_names(body))
+            and is_loaded(models, MODELS["deep"])
+            and not is_loaded(models, MODELS["fast"])
+        ):
+            model = MODELS["deep"]
+            thinking = False
+            budget = None
+            note = (note + "; " if note else "") + "warm-stay on Qwen 4 (non-thinking, no swap)"
         if (
             door == "openai"
             and tier == "fast"
@@ -2944,6 +2953,9 @@ class Handler(BaseHTTPRequestHandler):
         elif door == "openai" and thinking and budget and body.get("_internal_advanced_deck"):
             budget = ADVANCED_DECK_THINK_BUDGET
             note = (note + "; " if note else "") + f"advanced deck thinking budget {budget}"
+        elif door == "openai" and thinking and budget and body.get("_internal_vision_qa"):
+            budget = VISION_QA_THINK_BUDGET
+            note = (note + "; " if note else "") + f"vision qa thinking budget {budget}"
         elif door == "openai" and thinking and budget and body.get("_internal_family_table"):
             budget = FAMILY_TABLE_THINK_BUDGET
             note = (note + "; " if note else "") + f"family table thinking budget {budget}"
@@ -3291,7 +3303,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _coding_brief(body, tier, entry):
-        if body.get("_internal_repair") or body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals") or has_external_tools(body):
+        if body.get("_internal_repair") or body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_vision_qa") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals") or has_external_tools(body):
             return
         reason = entry.get("reason", "")
         if not needs_coding_brief(tier, reason):
@@ -4449,7 +4461,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @classmethod
     def _html_footer_with_repair(cls, body, text, model, entry, emit_fn=None, status_fn=None):
-        if body.get("_internal_repair") or body.get("_internal_scene3d") or body.get("_internal_family_table") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals") or has_external_tools(body) or has_structured_response_format(body):
+        if body.get("_internal_repair") or body.get("_internal_scene3d") or body.get("_internal_family_table") or body.get("_internal_vision_qa") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals") or has_external_tools(body) or has_structured_response_format(body):
             return None
         low = (text or "").lower()
         if "</html>" not in low and ">>>>>>> replace" not in low:

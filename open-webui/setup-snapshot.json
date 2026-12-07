@@ -535,12 +535,12 @@
     {
       "id": "qwen3.6-35b-a3b",
       "base_model_id": null,
-      "name": "Qwen 3.6 35B",
+      "name": "Qwen 3.6 35B (retired)",
       "params": {},
       "meta": {
         "profile_image_url": null,
         "background_image_url": null,
-        "description": null,
+        "description": "Retired; redirects to Pro (Qwen 4 35B-A3B)",
         "i18n": null,
         "capabilities": null,
         "knowledge": null,
@@ -962,7 +962,6 @@
       "gemma-4-12b-it-qat",
       "lfm3-1.7b",
       "qwen3.5-4b",
-      "qwen3.6-35b-a3b",
       "qwen4-35b-a3b"
     ],
     "ui.prompt_suggestions": null,
