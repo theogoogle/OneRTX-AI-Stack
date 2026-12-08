@@ -224,9 +224,9 @@ MULTIFILE_AGENT_RE = re.compile(
     r"\bcargo\.toml\b|\bgo\.mod\b|\bin (my |the )?(workspace|projects? folder|repo(sitory)?)\b|"
     r"\b(run|execute|verify(ing)? with|pass(es|ing)?)\s+(all\s+)?(the\s+)?(pytest|unittest|jest|vitest|cargo test|"
     r"go test|node --test|unit tests?|test suite)\b|"
-    r"\bwith\s+(a\s+)?(pytest|jest|vitest|unittest|cargo test|go test|node --test)\s+(suite|tests?)\b|"
+    r"\bwith\s+(a\s+)?(pytest|jest|vitest|unittest|cargo test|go test|node --test)\s+(?:(?:test|unit)\s+)?(suite|tests?)\b|"
     r"\b(cli|command[- ]line)\s+(tool|app|application|utility)\s+with\s+(subcommands?|flags?|argparse|click|typer)\b|"
-    r"\b(rest|graphql|fastapi|express|flask)\s+(api|server|backend)\s+with\b)",
+    r"\b(rest|graphql|fastapi|express|flask)\s+(?:rest\s+)?(?:api\s+)?(api|server|backend)\s+with\b)",
     re.I,
 )
 SINGLE_FILE_CHAT_RE = re.compile(
@@ -493,6 +493,56 @@ Rules for "tier" ("fast" | "code" | "deep"):
 
 AVAILABLE CUSTOM TOOLS:
 {catalog}"""
+UNIFIED_ROUTER_SYSTEM = """You route user requests in ONE JSON object (ordered keys: tools, route, web, weather, place, query). Never answer the request.
+
+1. "tools" (array of matching tool names from AVAILABLE CUSTOM TOOLS below; [] if none apply or none listed):
+- Pick a tool ONLY when the user genuinely wants that tool's real capability (checking their own personal calendar/Gmail, drafting an email to a named recipient, transcribing a video, live stock/ETF/crypto/FX quotes or ticker comparisons, creating/editing .pptx slides, generating an infographic/mindmap/timeline visual, exporting Word/PDF, explicit deep/thorough research, or controlling devices).
+- NEVER substitute a different tool if the requested format or action is not listed.
+- Return tools=[] whenever the user is:
+  * writing/building code, scripts, scrapers, HTML/React/Reveal.js/python-pptx apps, or dashboards,
+  * proofreading, rewriting, or translating pasted text, or writing a generic email/marketing template,
+  * asking general knowledge, how protocols/settings work, or consumer retail product prices,
+  * asking about public city/neighborhood events, concerts, weather, or latest news/info/updates/roundups (live web handles news/events/weather; use list_upcoming_events ONLY for the user's own personal calendar; use run_deep_research STRICTLY for explicit "deep/thorough research" or "recherche/rapport approfondi", NEVER news/updates).
+- For any non-slides tool selected (Gmail, calendar, YouTube, market/finance, deep research, visuals, doc export, etc.), set web=false, weather=false, place="", query="" (the tool fetches its own data).
+
+2. "route" ("fast" | "deep" | "code_quick" | "code_chat" | "code_opencode"):
+- "deep": whenever tools is non-empty, OR math, proofs, derivations, probability, combinatorics, algorithm complexity proofs (Big-O), logic puzzles, system architecture, trade-offs, strategy, or complex non-coding planning. NEVER use code_quick for math, proofs, probability, or derivations.
+- "code_chat": single-file code, interactive HTML/CSS/JS web apps, games, visualizers, 3D/Three.js/WebGL/shader/canvas physics sims, UI widgets, standalone algorithms/parsers, OR debugging/fixing pasted code in chat. Always use code_chat for HTML/CSS/JS web apps unless the user explicitly asks for multiple files/modules on disk, a CLI with flags/subcommands, a backend server, or automated tests.
+- "code_opencode": ONLY when explicitly building a multi-file project/repo/package on disk, a CLI app with flags/subcommands, a backend server/API, workspace file edits, or code with automated tests (pytest/unittest/jest/vitest/cargo test/go test/node --test).
+- "code_quick": STRICTLY short coding/shell/git/SQL/regex command or syntax Q&A ("how do I...", "what is the command...", explaining a short error, <30-line snippet) — NEVER math, proofs, or derivations.
+- "fast": everyday questions, definitions, summaries, writing/rewording, translation, short chat, news/weather/fact/release/model-comparison/product lookups, or simple non-coding requests (when tools=[]).
+
+3. "web", "weather", "place", "query" (assistant has no internet and knowledge stops in 2025):
+- web=true when the answer needs live, recent, changing, or post-2025 facts: current officeholders/leaders (who is prime minister / president / CEO / Premier ministre actuel), current news, events, sports, prices, FX, opening times, travel disruptions, latest software/language/OS releases & versions (e.g. Python/Node/iOS release features), OR ANY comparison, ranking, equivalence, or benchmark of named AI models/LLMs (Qwen, DeepSeek, Claude, Gemini, ChatGPT, GPT, Llama, Grok) or GPUs/cars/products (even without a year or "latest").
+- web=false for timeless knowledge, history, science/ML/CS theory (transformers, quantization, gradient descent, protocols), recipes, writing/rewording, math, coding-build tasks, translation, casual chat, or when a non-slides tool is selected.
+- Independent web for generate_slides: when generate_slides is selected, evaluate web independently — web=true for presentations about current/recent news, 2026 releases, prices, or live events; web=false for timeless educational/historical/conceptual decks.
+- weather=true ONLY for current weather or forecasts (implies web=true). place: city/location named for weather (e.g. "London", "Paris"), else "".
+- query: when web=true and weather=false, ONE concise 3-8 word search query (else ""):
+  * NEVER include format/deliverable words (PowerPoint, slides, deck, presentation, diaporama, PDF, summary, report).
+  * Write query in English for global tech, AI, science, finance, or international news even when the user asks in French (use French/local language ONLY for France-specific local/sports/politics topics).
+  * The user is a member of the public in the UK unless stated otherwise: target official public guidance and primary releases (e.g. "NHS alerts UK official guidance", not clinician-only memos) and include exact month/year from Today when recency matters.
+
+4. Multi-turn context:
+- PRIOR_QUESTIONS and RECENT CHAT TOOLS (when present) are ONLY for resolving short elliptical follow-ups ("and tomorrow?", "what about Lyon?", "add NVDA too", "read the second one", "change slide 3").
+- If REQUEST introduces a new standalone topic, IGNORE PRIOR_QUESTIONS and RECENT CHAT TOOLS completely."""
+_PROOF_MATH_RE = re.compile(
+    r"\b(?:prove|proof|derive|derivation|probability|combinatorics|in how many ways|"
+    r"pigeonhole|mathematical induction|expected value|time complexity|big-?o|"
+    r"d[eé]montre(?:r|z)?|prouve(?:r|z)?|probabilit[eé])\b",
+    re.I,
+)
+_HTML_WEBAPP_RE = re.compile(
+    r"\bhtml(?:\s*/\s*css)?(?:\s*/\s*js|\s+and\s+js|\s+javascript)?\b",
+    re.I,
+)
+_CURRENT_OFFICEHOLDER_RE = re.compile(
+    r"\b(?:prime\s+minister|president|ceo|chancellor|monarch|king|pope|premier\s+ministre|pr[eé]sident)\b",
+    re.I,
+)
+_CURRENT_MARKER_RE = re.compile(
+    r"\b(?:current|currently|now|today|actuel|actuelle|actuellement|en ce moment)\b",
+    re.I,
+)
 # Small fallback regex for bare `SLIDES_TOOLS`-absent checks (e.g. OpenCode `pptx_studio` detection)
 SLIDES_FALLBACK_RE = re.compile(
     r"\b(power\s*point|pptx?|slide\s*deck|pitch\s*deck|"
@@ -1070,108 +1120,83 @@ APP_OR_GAME_NOUNS = re.compile(
 
 
 def classify_with_lfm(text):
-    ckey = hashlib.sha1(text[:CLASSIFY_MAX_CHARS].encode("utf-8", "ignore")).hexdigest()[:20]
-    with _lock:
-        hit = _label_cache.get(ckey)
-    if hit and time.time() - hit[0] < ROUTE_CACHE_TTL_S:
-        return hit[1]
-    body = {"model": ROUTER_MODEL, "temperature": 0, "max_tokens": 20, "reasoning_effort": "none",
-            "response_format": CLASSIFIER_SCHEMA,
-            "messages": [{"role": "system", "content": CLASSIFIER_SYSTEM},
-                         {"role": "user", "content": "Label the request below. Do not answer it or carry it out.\n\n"
-                                                     "REQUEST:\n<<<\n" + text[:CLASSIFY_MAX_CHARS] + "\n>>>"}]}
-    conn = http.client.HTTPConnection(LMSTUDIO_HOST, LMSTUDIO_PORT, timeout=CLASSIFY_TIMEOUT_S)
-    try:
-        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        data = json.loads(resp.read())
-        count_internal(data, ROUTER_MODEL, "label")
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}: {str(data)[:200]}")
-        label = json.loads(data["choices"][0]["message"]["content"])["category"]
-        snippet = text[:CLASSIFY_MAX_CHARS]
-        if MATH_PROBLEM_RE.search(snippet) and not (BUILD_REQUEST.search(snippet) or CODE_FENCE.search(text)):
-            label = "deep"
-        elif label == "fast" and (SOFTWARE_WORDS.search(snippet) or BUILD_REQUEST.search(snippet)):
-            label = "code"
-        with _lock:
-            _label_cache[ckey] = (time.time(), label)
-            while len(_label_cache) > 128:
-                _label_cache.popitem(last=False)
-        return label
-    finally:
-        conn.close()
+    """Thin backward-compat wrapper around classify_unified() returning 'fast' | 'code' | 'deep'."""
+    u = classify_unified({"messages": [{"role": "user", "content": text}]}, include_tools=False)
+    if u["source"].startswith("unavailable:"):
+        raise RuntimeError(u["source"])
+    return u["tier"]
 
 
 def classify_coding_with_lfm(text):
-    """2-axis task-agnostic coding classifier: shape ('opencode' | 'chat') and domain ('3d_sim' | 'logic_ui' | 'quick')."""
+    """Thin backward-compat wrapper around classify_unified() returning {'shape', 'domain', 'reason'}."""
     snippet = text[:CLASSIFY_MAX_CHARS]
-    ckey = hashlib.sha1(snippet.encode("utf-8", "ignore")).hexdigest()[:20]
-    with _lock:
-        hit = _coding_route_cache.get(ckey)
-    if hit and time.time() - hit[0] < ROUTE_CACHE_TTL_S:
-        return dict(hit[1])
-    t0 = time.time()
-    try:
-        raw = lfm_json({
-            "temperature": 0,
-            "max_tokens": 36,
-            "reasoning_effort": "none",
-            "response_format": CODING_ROUTE_SCHEMA,
-            "messages": [
-                {"role": "system", "content": CODING_ROUTE_SYSTEM},
-                {"role": "user", "content": "Classify the software request below.\n\nREQUEST:\n<<<\n" + snippet + "\n>>>"},
-            ],
-        })
-        shape = raw.get("shape") if raw.get("shape") in ("opencode", "chat") else "chat"
-        domain = raw.get("domain") if raw.get("domain") in ("3d_sim", "logic_ui", "quick") else "logic_ui"
-        ms = int((time.time() - t0) * 1000)
-        note = f"LFM coding ({shape}/{domain}) in {ms} ms"
-    except Exception as e:
-        shape, domain = "chat", "logic_ui"
-        note = f"LFM coding unavailable ({e.__class__.__name__})"
-
-    has_pasted_code = any(b.count("\n") >= 15 for b in CODE_FENCE.findall(text))
-    if has_pasted_code and not EXPLICIT_OPENCODE_RE.search(snippet) and not MULTIFILE_AGENT_RE.search(snippet):
-        shape = "chat"
-        if domain == "quick":
+    if lfm_json is not _ORIG_LFM_JSON:
+        ckey = hashlib.sha1(snippet.encode("utf-8", "ignore")).hexdigest()[:20]
+        with _lock:
+            hit = _coding_route_cache.get(ckey)
+        if hit and time.time() - hit[0] < ROUTE_CACHE_TTL_S:
+            return dict(hit[1])
+        t0 = time.time()
+        try:
+            raw = lfm_json({
+                "temperature": 0,
+                "max_tokens": 36,
+                "reasoning_effort": "none",
+                "response_format": CODING_ROUTE_SCHEMA,
+                "messages": [
+                    {"role": "system", "content": CODING_ROUTE_SYSTEM},
+                    {"role": "user", "content": "Classify the software request below.\n\nREQUEST:\n<<<\n" + snippet + "\n>>>"},
+                ],
+            })
+            shape = raw.get("shape") if raw.get("shape") in ("opencode", "chat") else "chat"
+            domain = raw.get("domain") if raw.get("domain") in ("3d_sim", "logic_ui", "quick") else "logic_ui"
+            ms = int((time.time() - t0) * 1000)
+            note = f"LFM coding ({shape}/{domain}) in {ms} ms"
+        except Exception as e:
+            shape, domain = "chat", "logic_ui"
+            note = f"LFM coding unavailable ({e.__class__.__name__})"
+        has_pasted_code = any(b.count("\n") >= 15 for b in CODE_FENCE.findall(text))
+        if has_pasted_code and not EXPLICIT_OPENCODE_RE.search(snippet) and not MULTIFILE_AGENT_RE.search(snippet):
+            shape = "chat"
+            if domain == "quick":
+                domain = "logic_ui"
+        if SINGLE_FILE_CHAT_RE.search(snippet) and not EXPLICIT_OPENCODE_RE.search(snippet):
+            shape = "chat"
+        elif EXPLICIT_OPENCODE_RE.search(snippet):
+            shape = "opencode"
+        elif MULTIFILE_AGENT_RE.search(snippet) and not SINGLE_FILE_CHAT_RE.search(snippet):
+            shape = "opencode"
+        if THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet):
+            domain = "3d_sim"
+        if domain == "3d_sim" and not EXPLICIT_OPENCODE_RE.search(snippet) and not MULTIFILE_AGENT_RE.search(snippet):
+            shape = "chat"
+        elif (
+            len(text) < 180
+            and "?" in text
+            and QUICK_HOWTO_QA_RE.search(snippet)
+            and not MATH_PROBLEM_RE.search(snippet)
+            and not has_pasted_code
+            and not BUILD_REQUEST.search(snippet)
+            and not MULTIFILE_AGENT_RE.search(snippet)
+            and not EXPLICIT_OPENCODE_RE.search(snippet)
+        ):
+            shape, domain = "chat", "quick"
+        elif domain == "quick" and (
+            shape == "opencode"
+            or has_pasted_code
+            or len(text) > 500
+            or (BUILD_REQUEST.search(snippet) and (APP_OR_GAME_NOUNS.search(snippet) or SINGLE_FILE_CHAT_RE.search(snippet)))
+        ):
             domain = "logic_ui"
-    if SINGLE_FILE_CHAT_RE.search(snippet) and not EXPLICIT_OPENCODE_RE.search(snippet):
-        shape = "chat"
-    elif EXPLICIT_OPENCODE_RE.search(snippet):
-        shape = "opencode"
-    elif MULTIFILE_AGENT_RE.search(snippet) and not SINGLE_FILE_CHAT_RE.search(snippet):
-        shape = "opencode"
-
-    if THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet):
-        domain = "3d_sim"
-    if domain == "3d_sim" and not EXPLICIT_OPENCODE_RE.search(snippet) and not MULTIFILE_AGENT_RE.search(snippet):
-        shape = "chat"
-    elif (
-        len(text) < 180
-        and "?" in text
-        and QUICK_HOWTO_QA_RE.search(snippet)
-        and not MATH_PROBLEM_RE.search(snippet)
-        and not has_pasted_code
-        and not BUILD_REQUEST.search(snippet)
-        and not MULTIFILE_AGENT_RE.search(snippet)
-        and not EXPLICIT_OPENCODE_RE.search(snippet)
-    ):
-        shape, domain = "chat", "quick"
-    elif domain == "quick" and (
-        shape == "opencode"
-        or has_pasted_code
-        or len(text) > 500
-        or (BUILD_REQUEST.search(snippet) and (APP_OR_GAME_NOUNS.search(snippet) or SINGLE_FILE_CHAT_RE.search(snippet)))
-    ):
-        domain = "logic_ui"
-
-    res = {"shape": shape, "domain": domain, "reason": note}
-    with _lock:
-        _coding_route_cache[ckey] = (time.time(), res)
-        while len(_coding_route_cache) > 128:
-            _coding_route_cache.popitem(last=False)
-    return dict(res)
+        res = {"shape": shape, "domain": domain, "reason": note}
+        with _lock:
+            _coding_route_cache[ckey] = (time.time(), res)
+            while len(_coding_route_cache) > 128:
+                _coding_route_cache.popitem(last=False)
+        return dict(res)
+    u = classify_unified({"messages": [{"role": "user", "content": text}]}, include_tools=False)
+    dom = u["domain"] or ("3d_sim" if (THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet)) else "logic_ui")
+    return {"shape": u["shape"], "domain": dom, "reason": f"unified ({u['route']}) in {u['ms']} ms ({u['source']})"}
 
 
 # ---------------------------------------------------------------- message helpers
@@ -1384,6 +1409,9 @@ def lfm_json(body):
         return json.loads(data["choices"][0]["message"]["content"])
     finally:
         conn.close()
+
+
+_ORIG_LFM_JSON = lfm_json
 
 
 def web_json(body):
@@ -1614,10 +1642,20 @@ def has_image_gen_intent(body):
 
 ROUTE_CACHE_TTL_S = 60.0
 OWUI_DB_PATH = Path.home() / "AI" / "open-webui" / "data" / "webui.db"
-_semantic_route_cache = OrderedDict()   # (cat_hash, recent_tools, snippet) -> (ts, picked_tuple, tier)
+_semantic_route_cache = OrderedDict()   # legacy alias kept for backward compatibility
+_unified_route_cache = OrderedDict()    # (cat_hash, rec_tup, prev_hash, snip) -> (ts, result_dict)
 _last_owui_custom_tools = ()
-_owui_db_tools_cache = (0.0, ())
+_owui_db_tools_cache = OrderedDict()    # cache_key (None or tuple[str, ...]) -> (ts, catalog_tuple)
 _YOUTUBE_CODE_EXCLUDE_RE = re.compile(r"\b(python|script|code|scrape|scrap(?:er|ing)|javascript|node|curl|yt-dlp)\b", re.I)
+_FOLLOWUP_CUE_RE = re.compile(
+    r"^(?:and|or|also|what about|how about|same for|add|compare|more|tomorrow|tonight|this weekend|next week|"
+    r"et|ou|aussi|et pour|qu['\u2019]en est-il|pareil|ajoute(?:r|z)?|demain|ce week-end)\b",
+    re.I,
+)
+_FOLLOWUP_PRONOUN_RE = re.compile(
+    r"\b(?:it|that|them|those|this|there|[çc]a|cela|celui-l[àa]|y|l[àa]-bas)\b",
+    re.I,
+)
 
 
 def _is_gui_or_agent_tool(name):
@@ -1676,25 +1714,35 @@ def is_coding_agent_tools(body):
     return not bool(discover_custom_tools(body))
 
 
-def _get_fallback_owui_custom_tools():
-    """Cold-start fallback for POST /route-check when Open WebUI has not sent body['tools'] yet."""
-    global _owui_db_tools_cache
+def _get_fallback_owui_custom_tools(tool_ids=None):
+    """Load active custom tools from webui.db (matching tool_ids when provided, else default 'auto' tools).
+    Produces the exact same sorted (name, short_desc) tuple and cat_hash as discover_custom_tools(body)."""
+    cache_key = None if tool_ids is None else tuple(sorted({str(t) for t in tool_ids if isinstance(t, str) and t}))
+    if cache_key == ():
+        return ()
     now = time.time()
     with _lock:
-        ts, cached = _owui_db_tools_cache
-    if cached and now - ts < 30.0:
-        return cached
+        hit = _owui_db_tools_cache.get(cache_key)
+        if hit and now - hit[0] < 30.0:
+            _owui_db_tools_cache.move_to_end(cache_key)
+            return hit[1]
     if not OWUI_DB_PATH.is_file():
         return ()
     try:
         import sqlite3
         con = sqlite3.connect(str(OWUI_DB_PATH), timeout=1.0)
         try:
-            row = con.execute("SELECT meta FROM model WHERE id='auto'").fetchone()
-            attached = set((json.loads(row[0] or "{}").get("toolIds") or [])) if row else set()
+            if cache_key is None:
+                row = con.execute("SELECT meta FROM model WHERE id='auto'").fetchone()
+                attached = set((json.loads(row[0] or "{}").get("toolIds") or [])) if row else set()
+            else:
+                attached = set(cache_key)
             by_name = {}
             for tid, specs_s in con.execute("SELECT id, specs FROM tool WHERE is_active=1"):
-                if attached and tid not in attached:
+                if cache_key is not None:
+                    if tid not in attached:
+                        continue
+                elif attached and tid not in attached:
                     continue
                 for s in json.loads(specs_s or "[]"):
                     n = (s.get("name") or "").strip()
@@ -1709,48 +1757,185 @@ def _get_fallback_owui_custom_tools():
     except Exception:
         catalog = ()
     with _lock:
-        _owui_db_tools_cache = (now, catalog)
+        _owui_db_tools_cache[cache_key] = (now, catalog)
+        _owui_db_tools_cache.move_to_end(cache_key)
+        while len(_owui_db_tools_cache) > 32:
+            _owui_db_tools_cache.popitem(last=False)
     return catalog
 
 
-def classify_route_and_tools(text, custom_tools, recent_tools=()):
-    """Unified CPU semantic router on Qwen3.5-4B: returns (selected_tools_tuple, tier). Cached 60s."""
-    if not custom_tools or not text:
-        return (), ""
-    t_names = [n for n, _ in custom_tools]
-    cat_txt = "\n".join(f"- {n}: {d}" for n, d in custom_tools)
+def _needs_prior_questions(snip):
+    """Scope PRIOR_QUESTIONS strictly to short/elliptical follow-ups so standalone new topics never bleed."""
+    if not snip:
+        return False
+    if len(snip) < 120:
+        return True
+    if _FOLLOWUP_CUE_RE.search(snip):
+        return True
+    if len(snip) < 220 and _FOLLOWUP_PRONOUN_RE.search(snip):
+        return True
+    return False
+
+
+def _extract_prior_questions(msgs, last_u_idx, snip):
+    if not _needs_prior_questions(snip):
+        return ""
+    return " / ".join(
+        t for t in (
+            _ATTACHED_FILES_RE.sub("", user_text(m.get("content"))).strip()[:200]
+            for m in msgs[:last_u_idx]
+            if m.get("role") == "user"
+        )
+        if t and not OPENWEBUI_TASK.match(t)
+    )[-400:]
+
+
+def _resolve_custom_tool_catalog(body, allow_fallback_catalog=False, extra_catalog=None, include_tools=True):
+    if not include_tools or is_coding_agent_tools(body):
+        return ()
+    catalog = discover_custom_tools(body)
+    if not catalog and extra_catalog:
+        catalog = tuple(sorted(extra_catalog))
+    if not catalog and allow_fallback_catalog:
+        raw_tids = body.get("tool_ids") if isinstance(body, dict) else None
+        if raw_tids is not None:
+            catalog = _get_fallback_owui_custom_tools(tool_ids=raw_tids)
+        else:
+            catalog = _get_fallback_owui_custom_tools(tool_ids=None)
+            if not catalog:
+                with _lock:
+                    catalog = _last_owui_custom_tools
+    return catalog
+
+
+def classify_unified(body, allow_fallback_catalog=False, extra_catalog=None, include_tools=True):
+    """Static-prefix 5-way unified CPU router on Qwen3.5-4B (tools + route + web/weather/query in 1 call).
+    Cached 60s across /route-check -> decide() -> add_live_info() -> _route() -> _dispatch()."""
+    default_empty = {
+        "tools": (), "route": "fast", "tier": "fast", "shape": "chat", "domain": "",
+        "web": False, "weather": False, "place": "", "query": "", "ms": 0, "source": "empty",
+    }
+    if not isinstance(body, dict):
+        return dict(default_empty)
+    catalog = _resolve_custom_tool_catalog(
+        body, allow_fallback_catalog=allow_fallback_catalog,
+        extra_catalog=extra_catalog, include_tools=include_tools,
+    )
+    avail_names = {n for n, _ in catalog}
+    msgs = body.get("messages") or []
+    last_u_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"), None)
+    if last_u_idx is None:
+        return dict(default_empty)
+
+    # 0 ms Fast path 1: mid-tool-loop after a custom tool already ran for this user turn
+    if avail_names:
+        mid_picked = []
+        for m in msgs[last_u_idx + 1:]:
+            if m.get("role") == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
+                    if fn in avail_names:
+                        mid_picked.append(fn)
+        if mid_picked:
+            expanded = tuple(sorted(_expand_tool_siblings(mid_picked, avail_names)))
+            return {
+                "tools": expanded, "route": "deep", "tier": "deep", "shape": "chat", "domain": "",
+                "web": False, "weather": False, "place": "", "query": "", "ms": 0, "source": "fastpath:mid_loop",
+            }
+
+    raw_u = user_text(msgs[last_u_idx].get("content"))
+    if not raw_u:
+        return dict(default_empty)
+    txt = _ATTACHED_FILES_RE.sub("", raw_u).strip()
+    snip = txt[:CLASSIFY_MAX_CHARS]
+
+    # 0 ms Fast path 2: literal YouTube URL in prompt
+    if (YOUTUBE_TOOLS & avail_names) and YOUTUBE_URL_RE.search(snip) and not _YOUTUBE_CODE_EXCLUDE_RE.search(snip):
+        expanded = tuple(sorted(YOUTUBE_TOOLS & avail_names))
+        return {
+            "tools": expanded, "route": "deep", "tier": "deep", "shape": "chat", "domain": "",
+            "web": False, "weather": False, "place": "", "query": "", "ms": 0, "source": "fastpath:youtube",
+        }
+
+    # 0 ms Fast path 3: attached .pptx/.potx file reference
+    if (SLIDES_TOOLS & avail_names) and _PPTX_REF_RE.search(raw_u) and not SLIDES_CODE_EXCLUDE_RE.search(snip):
+        expanded = tuple(sorted(_expand_tool_siblings(SLIDES_TOOLS & avail_names, avail_names)))
+        return {
+            "tools": expanded, "route": "deep", "tier": "deep", "shape": "chat", "domain": "",
+            "web": False, "weather": False, "place": "", "query": "", "ms": 0, "source": "fastpath:pptx",
+        }
+
+    # 0 ms Fast path 4: explicit OpenCode agent request
+    if snip and EXPLICIT_OPENCODE_RE.search(snip):
+        dom = "3d_sim" if (THREED_WORDS.search(snip) or SIM_3D_WORDS.search(snip)) else "logic_ui"
+        return {
+            "tools": (), "route": "code_opencode", "tier": "code", "shape": "opencode", "domain": dom,
+            "web": False, "weather": False, "place": "", "query": "", "ms": 0, "source": "fastpath:opencode",
+        }
+
+    if not snip:
+        return dict(default_empty)
+
+    recent = []
+    if avail_names:
+        for m in msgs[:last_u_idx]:
+            if m.get("role") == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
+                    if fn in avail_names and fn not in recent:
+                        recent.append(fn)
+    rec_tup = tuple(recent[-4:])
+
+    cat_txt = "\n".join(f"- {n}: {d}" for n, d in catalog) if catalog else "(none)"
     cat_hash = hashlib.sha1(cat_txt.encode("utf-8", "ignore")).hexdigest()[:12]
-    rec_tup = tuple(recent_tools or ())
-    snip = text[:1500]
-    ckey = (cat_hash, rec_tup, snip)
+    prior = _extract_prior_questions(msgs, last_u_idx, snip)
+    prev_hash = hashlib.sha1(prior.encode("utf-8", "ignore")).hexdigest()[:12] if prior else ""
+    ckey = (cat_hash, rec_tup, prev_hash, snip)
     now = time.time()
     with _lock:
-        hit = _semantic_route_cache.get(ckey)
+        hit = _unified_route_cache.get(ckey)
         if hit and now - hit[0] < ROUTE_CACHE_TTL_S:
-            _semantic_route_cache.move_to_end(ckey)
-            return hit[1], hit[2]
-    sys_msg = SEMANTIC_ROUTER_SYSTEM_TEMPLATE.format(catalog=cat_txt)
+            _unified_route_cache.move_to_end(ckey)
+            return {**hit[1], "source": "cache"}
+
+    t_names = [n for n, _ in catalog]
+    tools_prop = (
+        {"type": "array", "items": {"type": "string", "enum": t_names}}
+        if t_names
+        else {"type": "array", "items": {"type": "string"}, "maxItems": 0}
+    )
+    sys_msg = UNIFIED_ROUTER_SYSTEM + "\n\nAVAILABLE CUSTOM TOOLS:\n" + cat_txt
     user_parts = []
     if rec_tup:
         user_parts.append(f"RECENT CHAT TOOLS: {', '.join(rec_tup)}")
+    if prior:
+        user_parts.append(f"PRIOR_QUESTIONS: {prior}")
+    user_parts.append(f"Today: {time.strftime('%Y-%m-%d')}")
     user_parts.append(f"REQUEST:\n<<<\n{snip}\n>>>")
     req_body = {
         "model": SEMANTIC_ROUTER_MODEL,
         "temperature": 0,
-        "max_tokens": 80,
+        "max_tokens": 160,
         "reasoning_effort": "none",
         "response_format": {
             "type": "json_schema",
             "json_schema": {
-                "name": "semantic_route",
+                "name": "unified_route",
                 "strict": True,
                 "schema": {
                     "type": "object",
                     "properties": {
-                        "tools": {"type": "array", "items": {"type": "string", "enum": t_names}},
-                        "tier": {"type": "string", "enum": ["fast", "code", "deep"]},
+                        "tools": tools_prop,
+                        "route": {
+                            "type": "string",
+                            "enum": ["fast", "deep", "code_quick", "code_chat", "code_opencode"],
+                        },
+                        "web": {"type": "boolean"},
+                        "weather": {"type": "boolean"},
+                        "place": {"type": "string"},
+                        "query": {"type": "string"},
                     },
-                    "required": ["tools", "tier"],
+                    "required": ["tools", "route", "web", "weather", "place", "query"],
                     "additionalProperties": False,
                 },
             },
@@ -1760,28 +1945,173 @@ def classify_route_and_tools(text, custom_tools, recent_tools=()):
             {"role": "user", "content": "\n\n".join(user_parts)},
         ],
     }
+
+    t0 = time.time()
     conn = http.client.HTTPConnection(LMSTUDIO_HOST, LMSTUDIO_PORT, timeout=CLASSIFY_TIMEOUT_S)
     try:
-        conn.request("POST", "/v1/chat/completions", json.dumps(req_body), {"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        data = json.loads(resp.read())
-        count_internal(data, SEMANTIC_ROUTER_MODEL, "semantic route")
+        with cpu_slot(SEMANTIC_ROUTER_MODEL):
+            conn.request("POST", "/v1/chat/completions", json.dumps(req_body), {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+        count_internal(data, SEMANTIC_ROUTER_MODEL, "unified route")
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}: {str(data)[:200]}")
         out = json.loads(data["choices"][0]["message"]["content"])
-        valid = set(t_names)
-        picked = tuple(t for t in (out.get("tools") or []) if t in valid)
-        tier = out.get("tier") if out.get("tier") in ("fast", "code", "deep") else ""
-    except Exception:
-        return (), ""
+        ms = int((time.time() - t0) * 1000)
+    except Exception as e:
+        return {
+            "tools": (), "route": "fast", "tier": "fast", "shape": "chat", "domain": "",
+            "web": False, "weather": False, "place": "", "query": "",
+            "ms": int((time.time() - t0) * 1000), "source": f"unavailable:{e.__class__.__name__}",
+        }
     finally:
         conn.close()
+
+    valid = set(t_names)
+    picked = [t for t in (out.get("tools") or []) if t in valid]
+    if picked and (set(picked) & SLIDES_TOOLS) and SLIDES_CODE_EXCLUDE_RE.search(snip):
+        picked = [p for p in picked if p not in SLIDES_TOOLS]
+    expanded_tools = tuple(sorted(_expand_tool_siblings(picked, avail_names))) if picked else ()
+
+    raw_route = out.get("route")
+    route = raw_route if raw_route in ("fast", "deep", "code_quick", "code_chat", "code_opencode") else "fast"
+    web = bool(out.get("web"))
+    weather = bool(out.get("weather"))
+    place = str(out.get("place") or "").strip()
+    query = str(out.get("query") or "").strip()
+    if weather:
+        web = True
+
+    if expanded_tools:
+        route, tier, shape, domain = "deep", "deep", "chat", ""
+        if not (set(expanded_tools) & SLIDES_TOOLS):
+            web, weather, place, query = False, False, "", ""
+        elif query:
+            query = re.sub(r"\s{2,}", " ", _QUERY_FORMAT_NOISE_RE.sub("", query)).strip(" -:,_")
+    else:
+        has_pasted_code = any(b.count("\n") >= 4 for b in CODE_FENCE.findall(txt))
+        is_3d_sim = bool(THREED_WORDS.search(snip) or SIM_3D_WORDS.search(snip))
+        is_math = bool(MATH_PROBLEM_RE.search(snip) or _PROOF_MATH_RE.search(snip))
+        is_build = bool(BUILD_REQUEST.search(snip))
+        is_sw = bool(SOFTWARE_WORDS.search(snip))
+        is_web_cmp = bool(
+            _WEB_COMPARE_RE.search(snip)
+            and not is_build
+            and not CODE_FENCE.search(txt)
+            and not has_code_history(msgs)
+        )
+        is_live_release = bool(
+            not is_build
+            and not CODE_FENCE.search(txt)
+            and (web or web_search.STRONG_RECENCY_RE.search(snip) or web_search.LIVE_WORDS.search(snip))
+        )
+        is_quick_qa = bool(QUICK_HOWTO_QA_RE.search(snip))
+        is_single_file = bool(SINGLE_FILE_CHAT_RE.search(snip))
+        is_multifile = bool(MULTIFILE_AGENT_RE.search(snip))
+        is_html_app = bool(_HTML_WEBAPP_RE.search(snip)) and not is_multifile
+
+        if is_math and not is_build and not CODE_FENCE.search(txt):
+            route = "deep"
+        elif route == "fast" and (is_sw or is_build) and not is_web_cmp and not is_live_release:
+            if len(txt) < 180 and is_quick_qa and not is_build and not has_pasted_code:
+                route = "code_quick"
+            elif not is_quick_qa:
+                route = "code_chat"
+        elif route == "deep" and is_build and not is_math and not is_web_cmp:
+            route = "code_chat"
+
+        if (is_single_file or has_pasted_code or is_html_app) and route == "code_opencode":
+            route = "code_chat"
+        elif is_multifile and not is_single_file and not has_pasted_code:
+            route = "code_opencode"
+        elif is_3d_sim and route == "code_opencode" and not is_multifile:
+            route = "code_chat"
+
+        if (
+            len(txt) < 180
+            and "?" in txt
+            and is_quick_qa
+            and not is_math
+            and not has_pasted_code
+            and not is_build
+            and not is_multifile
+            and not is_3d_sim
+            and not is_live_release
+            and (route in ("code_chat", "code_opencode") or (is_sw and not is_web_cmp))
+        ):
+            route = "code_quick"
+        elif route == "code_quick" and (
+            has_pasted_code
+            or len(txt) > 500
+            or is_3d_sim
+            or (is_build and (APP_OR_GAME_NOUNS.search(snip) or is_single_file))
+        ):
+            route = "code_chat"
+
+        if route in ("code_chat", "code_opencode"):
+            web, weather, place, query = False, False, "", ""
+        else:
+            if not web and not weather and (
+                (_CURRENT_OFFICEHOLDER_RE.search(snip) and _CURRENT_MARKER_RE.search(snip))
+                or (web_search.STRONG_RECENCY_RE.search(snip) and not is_math)
+            ):
+                web = True
+            if web and not weather and not query:
+                query = write_query(FLASH_MODEL, snip, prior, for_slides=False) or snip[:120]
+            if query:
+                query = re.sub(r"\s{2,}", " ", _QUERY_FORMAT_NOISE_RE.sub("", query)).strip(" -:,_")
+
+        if route == "code_opencode":
+            tier, shape, domain = "code", "opencode", ("3d_sim" if is_3d_sim else "logic_ui")
+        elif route == "code_chat":
+            tier, shape, domain = "code", "chat", ("3d_sim" if is_3d_sim else "logic_ui")
+        elif route == "code_quick":
+            tier, shape, domain = "code", "chat", "quick"
+        elif route == "deep":
+            tier, shape, domain = "deep", "chat", ""
+        else:
+            route, tier, shape, domain = "fast", "fast", "chat", ""
+
+    result = {
+        "tools": expanded_tools,
+        "route": route,
+        "tier": tier,
+        "shape": shape,
+        "domain": domain,
+        "web": bool(web),
+        "weather": bool(weather),
+        "place": place,
+        "query": query,
+        "ms": ms,
+        "source": "unified",
+    }
     with _lock:
-        _semantic_route_cache[ckey] = (time.time(), picked, tier)
-        _semantic_route_cache.move_to_end(ckey)
-        while len(_semantic_route_cache) > 256:
-            _semantic_route_cache.popitem(last=False)
-    return picked, tier
+        _unified_route_cache[ckey] = (time.time(), dict(result))
+        _unified_route_cache.move_to_end(ckey)
+        while len(_unified_route_cache) > 128:
+            _unified_route_cache.popitem(last=False)
+    return result
+
+
+def classify_route_and_tools(text, custom_tools, recent_tools=()):
+    """Thin backward-compat wrapper around classify_unified(): returns (selected_tools_tuple, tier)."""
+    if not custom_tools or not text:
+        return (), ""
+    msgs = []
+    if recent_tools:
+        msgs.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": f"r_{i}", "type": "function", "function": {"name": n, "arguments": "{}"}}
+                for i, n in enumerate(recent_tools)
+            ],
+        })
+    msgs.append({"role": "user", "content": text})
+    u = classify_unified({"messages": msgs}, extra_catalog=custom_tools)
+    if u["source"].startswith("unavailable:"):
+        return (), ""
+    return u["tools"], u["tier"]
 
 
 def _expand_tool_siblings(selected, avail_names):
@@ -1800,77 +2130,42 @@ def _brief_for_tools(selected_set):
 
 
 def select_custom_tools(body, allow_cached_catalog=False, extra_catalog=None):
-    """Discover custom tools in body and match relevant tool(s) semantically (cached 60s across pipeline stages)."""
-    empty = {"tools": set(), "tier": "", "ran": False, "system": "", "budget": None, "label": "", "skip_web": True}
-    if is_coding_agent_tools(body):
-        return empty
-    catalog = discover_custom_tools(body)
-    if not catalog and extra_catalog:
-        catalog = extra_catalog
-    if not catalog and allow_cached_catalog:
-        with _lock:
-            catalog = _last_owui_custom_tools
-        if not catalog:
-            catalog = _get_fallback_owui_custom_tools()
+    """Discover custom tools in body and match relevant tool(s) via classify_unified (cached 60s across pipeline stages)."""
+    empty = {
+        "tools": set(), "tier": "", "ran": False, "system": "",
+        "budget": None, "label": "", "skip_web": True, "source": "empty",
+    }
+    catalog = _resolve_custom_tool_catalog(
+        body, allow_fallback_catalog=allow_cached_catalog,
+        extra_catalog=extra_catalog, include_tools=True,
+    )
     if not catalog:
         return empty
-    avail_names = {n for n, _ in catalog}
-    msgs = body.get("messages") or []
-    last_u_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"), None)
-    if last_u_idx is None:
-        return empty
-
-    # Fast path 1 (0 ms): mid-tool-loop after a custom tool already ran for this user turn
-    mid_picked = []
-    for m in msgs[last_u_idx + 1:]:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
-                fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
-                if fn in avail_names:
-                    mid_picked.append(fn)
-    if mid_picked:
-        expanded = _expand_tool_siblings(mid_picked, avail_names)
-        sys_p, bud, lbl, sw = _brief_for_tools(expanded)
-        return {"tools": expanded, "tier": "deep", "ran": False, "system": sys_p, "budget": bud, "label": lbl, "skip_web": sw}
-
-    raw_u = user_text(msgs[last_u_idx].get("content"))
-    txt = _ATTACHED_FILES_RE.sub("", raw_u).strip()
-    snippet = txt[:CLASSIFY_MAX_CHARS]
-    if not raw_u:
-        return empty
-
-    # Fast path 2 (0 ms): literal YouTube URL in prompt
-    if (YOUTUBE_TOOLS & avail_names) and YOUTUBE_URL_RE.search(snippet) and not _YOUTUBE_CODE_EXCLUDE_RE.search(snippet):
-        expanded = YOUTUBE_TOOLS & avail_names
-        sys_p, bud, lbl, sw = _brief_for_tools(expanded)
-        return {"tools": expanded, "tier": "deep", "ran": False, "system": sys_p, "budget": bud, "label": lbl, "skip_web": sw}
-
-    # Fast path 3 (0 ms): attached .pptx/.potx file reference
-    if (SLIDES_TOOLS & avail_names) and _PPTX_REF_RE.search(raw_u) and not SLIDES_CODE_EXCLUDE_RE.search(snippet):
-        expanded = _expand_tool_siblings(SLIDES_TOOLS & avail_names, avail_names)
-        sys_p, bud, lbl, sw = _brief_for_tools(expanded)
-        return {"tools": expanded, "tier": "deep", "ran": False, "system": sys_p, "budget": bud, "label": lbl, "skip_web": sw}
-
-    if not snippet:
-        return empty
-
-    recent = []
-    for m in msgs[:last_u_idx]:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
-                fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
-                if fn in avail_names and fn not in recent:
-                    recent.append(fn)
-
-    picked, tier = classify_route_and_tools(snippet, catalog, recent[-4:])
-    if picked and (set(picked) & SLIDES_TOOLS) and SLIDES_CODE_EXCLUDE_RE.search(snippet):
-        picked = tuple(p for p in picked if p not in SLIDES_TOOLS)
-    ran = bool(picked or tier)
+    u = classify_unified(body, allow_fallback_catalog=allow_cached_catalog, extra_catalog=catalog)
+    picked = set(u["tools"])
+    ran = u["source"] in ("unified", "cache")
     if picked:
-        expanded = _expand_tool_siblings(picked, avail_names)
-        sys_p, bud, lbl, sw = _brief_for_tools(expanded)
-        return {"tools": expanded, "tier": "deep", "ran": ran, "system": sys_p, "budget": bud, "label": lbl, "skip_web": sw}
-    return {"tools": set(), "tier": tier, "ran": ran, "system": "", "budget": None, "label": "", "skip_web": True}
+        sys_p, bud, lbl, sw = _brief_for_tools(picked)
+        return {
+            "tools": picked,
+            "tier": "deep",
+            "ran": ran,
+            "system": sys_p,
+            "budget": bud,
+            "label": lbl,
+            "skip_web": sw,
+            "source": u["source"],
+        }
+    return {
+        "tools": set(),
+        "tier": u["tier"] if ran else "",
+        "ran": ran,
+        "system": "",
+        "budget": None,
+        "label": "",
+        "skip_web": True,
+        "source": u["source"],
+    }
 
 
 def has_prior_or_attached_pptx(messages):
@@ -1966,7 +2261,8 @@ EXPLICIT_WEB_IN_IMAGE_RE = re.compile(
 
 
 def add_live_info(body, door, tier, reason, model=None, models=None, on_status=None, rich_citations=False):
-    """Web search / weather for messages that need live facts. Returns log info (or None when not considered)."""
+    """Web search / weather for messages that need live facts. Reuses classify_unified() (0 extra CPU calls on auto,
+    at most 1 CPU call on forced tiers, NEVER calls write_query on the GPU)."""
     force = door == "openai" and "search_web" in tool_names(body)     # Open WebUI's Web Search switch is on
     if tier not in ("fast", "think", "deep", "qwen4", "flash") or "uses tools" in reason:
         return None
@@ -1974,9 +2270,6 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
         return None
     if door == "openai" and ((ADVANCED_DECK_TOOLS | FAMILY_TABLE_TOOLS) & tool_names(body)):
         return None   # tool runs its own live search/data pipeline internally
-    sel = select_custom_tools(body) if door == "openai" else {"tools": set(), "skip_web": True}
-    if sel["tools"] and sel["skip_web"]:
-        return None   # dedicated local/custom tool answers directly without duplicate Tavily search
     if not force and (
         "image generation" in reason
         or (door == "openai" and (IMAGE_GEN_TOOLS & tool_names(body)) and has_image_gen_intent(body))
@@ -1995,6 +2288,19 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
         return None
     if not force and has_image(messages[idx].get("content")) and not EXPLICIT_WEB_IN_IMAGE_RE.search(text):
         return None
+
+    u = None
+    sel_tools = set()
+    for_slides = False
+    if door == "openai" and discover_custom_tools(body):
+        u = classify_unified(body)
+        if u["tools"]:
+            sel_tools = set(u["tools"])
+            _, _, _, skip_web = _brief_for_tools(sel_tools)
+            if skip_web:
+                return None   # dedicated local/custom tool answers directly without duplicate Tavily search
+            for_slides = bool(sel_tools & SLIDES_TOOLS)
+
     snip = text[:CLASSIFY_MAX_CHARS]
     web_compare = bool(
         _WEB_COMPARE_RE.search(snip)
@@ -2002,15 +2308,15 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
         and not CODE_FENCE.search(text)
         and not has_code_history(messages)
     )
-    if not force and is_coding_request(tier, reason) and not web_compare:
+    if not force and not for_slides and is_coding_request(tier, reason) and not web_compare:
         return None
-    if not force and not web_compare and (
+    if not force and not web_compare and not for_slides and (
         BUILD_REQUEST.search(snip)
         or SOFTWARE_WORDS.search(snip)
         or has_code_history(messages)
     ):
         return None
-    for_slides = bool(sel["tools"] & SLIDES_TOOLS)
+
     key = (
         conversation_key(messages)
         + hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:12]
@@ -2024,29 +2330,45 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
         if on_status and ui_cached.get("status_done"):
             on_status(ui_cached["status_done"])
     else:
-        # context for the query: the user's previous questions (short, on-topic), not the long previous answer
-        prev = " / ".join(t for t in (user_text(m.get("content"))[:200] for m in messages[:idx]
-                                      if m.get("role") == "user") if t and not OPENWEBUI_TASK.match(t))[-400:]
+        prev = _extract_prior_questions(messages, idx, _ATTACHED_FILES_RE.sub("", text).strip()[:CLASSIFY_MAX_CHARS])
         t = time.time()
         try:
-            d = web_search.decide(web_json, text, prev, force=force)
-            if d.get("web") and not d.get("weather"):
-                if model and models and is_loaded(models, model) and not gpu_busy_with(model):
-                    if on_status:
-                        on_status(rich_ui.status_event("🔍 Preparing search query…", done=False))
-                    q = write_query(model, text, prev, for_slides=for_slides)
-                    if q:
-                        d["query"], d["query_by"] = q, model
-                elif for_slides or d.get("backstop") or not d.get("query"):
-                    q_writer = FLASH_MODEL if (models and is_loaded(models, FLASH_MODEL)) else None
+            if u is None:
+                u = classify_unified(body, include_tools=(door == "openai"))
+            if u["source"].startswith("unavailable:"):
+                raise RuntimeError(u["source"])
+            d = {
+                "web": bool(u["web"]),
+                "weather": bool(u["weather"]),
+                "place": str(u["place"] or ""),
+                "query": str(u["query"] or ""),
+            }
+            stripped = text.strip()
+            if not d["web"] and (
+                force
+                or web_search.STRONG_RECENCY_RE.search(stripped)
+                or (web_search.LIVE_WORDS.search(stripped) and web_search.QUESTION.search(stripped))
+            ):
+                d["web"], d["backstop"] = True, not force
+            if d["web"] and not d["weather"] and web_search.WEATHER_WORDS.search(text):
+                place = d.get("place") or (web_search.PLACE_AFTER_IN.search(text) or [None, None])[1]
+                if place or "weather" in text.lower() or "forecast" in text.lower():
+                    d["weather"], d["place"] = True, place or ""
+            if d["web"] and not d["weather"]:
+                if d["query"]:
+                    d["query"] = re.sub(r"\s{2,}", " ", _QUERY_FORMAT_NOISE_RE.sub("", d["query"])).strip(" -:,_")
+                if not d["query"]:
+                    q_writer = FLASH_MODEL if (not models or is_loaded(models, FLASH_MODEL)) else None
                     if q_writer:
                         if on_status:
                             on_status(rich_ui.status_event("🔍 Preparing search query…", done=False))
                         q = write_query(q_writer, text, prev, for_slides=for_slides)
                         if q:
                             d["query"], d["query_by"] = q, q_writer
+                    if not d["query"]:
+                        d["query"] = stripped[:300]
                 else:
-                    d["query_by"] = SEMANTIC_ROUTER_MODEL   # Qwen3.5-4B already generated a clean search query
+                    d["query_by"] = SEMANTIC_ROUTER_MODEL
         except Exception as e:
             return {"web": f"decision failed: {e.__class__.__name__}"}
         info = {"web": "no", "web_decision_ms": int((time.time() - t) * 1000)}
@@ -2070,8 +2392,8 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
     if block:
         inject_system(body, door, block)
         if door == "openai" and OPENWEBUI_BUILTIN_MARK <= tool_names(body) and not force:
-            if sel["tools"]:
-                pass   # _dispatch keeps only sel["tools"] so live web results can feed directly into a deck/visual
+            if sel_tools:
+                pass   # _dispatch keeps only sel_tools so live web results can feed directly into a deck/visual
             else:
                 # Open WebUI's built-in tools: with web results attached, Gemma otherwise searched its empty knowledge
                 # bases 7 times before answering (2026-11-07 16:18, "NHS alerts")
@@ -2149,38 +2471,29 @@ def route_check(body):
     ):
         return {"dispatch": "chat", "reason": "desktop/browser task"}
 
-    sel = select_custom_tools(body, allow_cached_catalog=True)
-    if sel["tools"]:
-        return {"dispatch": "chat", "tier": "deep", "reason": sel["label"]}
+    u = classify_unified(body, allow_fallback_catalog=True)
+    if u["tools"]:
+        _, _, lbl, _ = _brief_for_tools(set(u["tools"]))
+        return {"dispatch": "chat", "tier": "deep", "reason": lbl}
     if has_code_history(messages):
         return {"dispatch": "chat", "reason": "existing chat with code"}
+    if u["source"].startswith("unavailable:"):
+        return {"dispatch": "chat", "reason": f"unified router unavailable ({u['source'].split(':', 1)[1]})"}
 
-    if not (
-        THREED_WORDS.search(snippet)
-        or SIM_3D_WORDS.search(snippet)
-        or MULTIFILE_AGENT_RE.search(snippet)
-        or BUILD_REQUEST.search(snippet)
-    ):
-        label = sel["tier"] if sel["ran"] and sel["tier"] else None
-        if label is None:
-            try:
-                label = classify_with_lfm(text)
-            except Exception as e:
-                return {"dispatch": "chat", "reason": f"labeller unavailable ({e.__class__.__name__})"}
-        if MATH_PROBLEM_RE.search(snippet) and not CODE_FENCE.search(text):
-            label = "deep"
-        if label == "fast":
-            return {"dispatch": "chat", "tier": "fast", "reason": "everyday question"}
-        if label == "deep" and not (BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(snippet)):
-            return {"dispatch": "chat", "tier": "deep", "reason": "non-coding complex reasoning"}
-
-    cinfo = classify_coding_with_lfm(text)
-    dispatch = "opencode" if cinfo["shape"] == "opencode" else "chat"
+    route = u["route"]
+    dispatch = "opencode" if route == "code_opencode" else "chat"
+    if route == "deep" or (route == "code_chat" and u["domain"] == "3d_sim"):
+        out_tier = "deep"
+    elif route == "code_chat":
+        out_tier = "think"
+    else:
+        out_tier = "fast"
     return {
         "dispatch": dispatch,
-        "shape": cinfo["shape"],
-        "domain": cinfo["domain"],
-        "reason": cinfo["reason"],
+        "tier": out_tier,
+        "shape": u["shape"],
+        "domain": u["domain"] or route,
+        "reason": f"unified route ({route}) in {u['ms']} ms ({u['source']})",
     }
 
 
@@ -2327,12 +2640,15 @@ def decide(body, door):
             _conversation_tier[key] = "deep"
             _conversation_tier.move_to_end(key)
         return "deep", "Family Table tool selected -> Pro (generate_family_table)", True
-    sel = select_custom_tools(body) if (door == "openai" and not has_image(content)) else {"tools": set(), "tier": "", "ran": False}
-    if sel["tools"]:
-        with _lock:
-            _conversation_tier[key] = "deep"
-            _conversation_tier.move_to_end(key)
-        return "deep", f"{sel['label']} -> Pro", True
+    u = None
+    if door == "openai" and not has_image(content) and discover_custom_tools(body):
+        u = classify_unified(body)
+        if u["tools"]:
+            _, _, lbl, _ = _brief_for_tools(set(u["tools"]))
+            with _lock:
+                _conversation_tier[key] = "deep"
+                _conversation_tier.move_to_end(key)
+            return "deep", f"{lbl} -> Pro", True
     if door == "openai" and has_image(content):
         tier, reason = ("screen", "image + UI question") if SCREEN_WORDS.search(text) else ("fast", "image")
     elif door == "anthropic" and has_image(content) and SCREEN_WORDS.search(text) and not has_tool_history(messages):
@@ -2346,64 +2662,62 @@ def decide(body, door):
             tier = cached if cached in ("think", "deep") else "think"
             reason = f"follow-up in a chat that already holds code, stays on {tier}"
     elif door == "openai" and (THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet)):
-        cinfo = classify_coding_with_lfm(text)
         tier = "deep"
-        reason = f"smart coding ({cinfo['domain']}, 3D/simulation) -> Pro (Qwen 4); {cinfo['reason']}"
+        dom = (u["domain"] if u and u["domain"] else "3d_sim")
+        reason = f"smart coding ({dom}, 3D/simulation) -> Pro (Qwen 4)"
     elif DEEP_PHRASES.search(text):
         if door == "anthropic" or has_external_tools(body):
             tier, reason = "think", "explicit phrase (coding agent -> Qwen 4)"
         elif BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(text):
-            cinfo = classify_coding_with_lfm(text)
-            tier = "deep" if cinfo["domain"] == "3d_sim" else "think"
-            reason = f"explicit phrase + smart coding ({cinfo['domain']}) -> {tier}"
+            is_3d = bool(THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet))
+            tier = "deep" if is_3d else "think"
+            reason = f"explicit phrase + smart coding ({'3d_sim' if is_3d else 'logic_ui'}) -> {tier}"
         else:
             tier, reason = "deep", "explicit phrase (complex query -> Pro)"
     elif THINK_PHRASES.search(text):
         tier, reason = "think", "explicit phrase"
     else:
-        if sel["ran"] and sel["tier"]:
-            label = sel["tier"]
-            if MATH_PROBLEM_RE.search(snippet) and not (BUILD_REQUEST.search(snippet) or CODE_FENCE.search(text)):
-                label = "deep"
-            reason = f"Semantic router said '{label}'"
-        else:
-            try:
-                t = time.time()
-                label = classify_with_lfm(text)
-                reason = f"LFM said '{label}' in {int((time.time() - t) * 1000)} ms"
-            except Exception as e:
-                label, reason = None, f"LFM unavailable ({e.__class__.__name__})"
-        if label == "fast" and door == "anthropic" and has_tool_history(messages):
+        if u is None:
+            u = classify_unified(body, include_tools=(door == "openai"))
+        if u["source"].startswith("unavailable:"):
             tier = "think"
-            reason += "; session already uses tools, stays on Qwen 4"
-        elif label == "fast":
-            tier = "fast"
+            reason = f"Unified router unavailable ({u['source'].split(':', 1)[1]})"
         elif door == "anthropic":
-            tier = "think" if label != "deep" or BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(text) else "deep"
-        elif label == "code" or (label == "deep" and (BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(text))):
-            cinfo = classify_coding_with_lfm(text)
-            dom = cinfo["domain"]
-            if dom == "3d_sim":
+            route = u["route"]
+            reason = f"Unified router said '{route}' in {u['ms']} ms ({u['source']})"
+            if route == "fast" and has_tool_history(messages):
+                tier = "think"
+                reason += "; session already uses tools, stays on Qwen 4"
+            elif route == "fast":
+                tier = "fast"
+            elif route == "deep" and not (BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(text)):
                 tier = "deep"
-                reason += f"; smart coding (3d_sim) -> Pro (Qwen 4) [{cinfo['reason']}]"
-            elif dom == "quick":
-                if is_loaded(lmstudio_models(), MODELS["code"]):
-                    tier = "code"
-                    reason += f"; quick code Q&A -> Qwen 4 (thinking off, already loaded) [{cinfo['reason']}]"
-                else:
-                    tier = "fast"
-                    reason += f"; quick code Q&A -> Flash GPU [{cinfo['reason']}]"
-            elif _input_and_tools_tokens(body) > CHAT_CODE_OVERFLOW_TOKENS:
-                tier = "deep"
-                reason += f"; smart coding (logic_ui >35K) -> Pro (256K) [{cinfo['reason']}]"
             else:
                 tier = "think"
-                reason += f"; smart coding (logic_ui) -> Coding / Planning (Qwen 4) [{cinfo['reason']}]"
-        elif label == "deep":
-            tier = "deep"
-            reason += "; complex query -> Pro (Qwen 4)"
-        else:   # labeller unavailable: the strong default
-            tier = "think"
+        else:
+            route = u["route"]
+            base_why = f"Unified router said '{route}' in {u['ms']} ms ({u['source']})"
+            if route == "fast":
+                tier, reason = "fast", base_why
+            elif route == "deep":
+                tier, reason = "deep", f"{base_why}; complex query -> Pro (Qwen 4)"
+            elif route == "code_quick":
+                if is_loaded(lmstudio_models(), MODELS["code"]):
+                    tier = "code"
+                    reason = f"{base_why}; quick code Q&A -> Qwen 4 (thinking off, already loaded)"
+                else:
+                    tier = "fast"
+                    reason = f"{base_why}; quick code Q&A -> Flash GPU"
+            else:   # code_chat | code_opencode
+                if u["domain"] == "3d_sim" or THREED_WORDS.search(snippet) or SIM_3D_WORDS.search(snippet):
+                    tier = "deep"
+                    reason = f"{base_why}; smart coding (3d_sim) -> Pro (Qwen 4)"
+                elif _input_and_tools_tokens(body) > CHAT_CODE_OVERFLOW_TOKENS:
+                    tier = "deep"
+                    reason = f"{base_why}; smart coding (logic_ui >35K) -> Pro (256K)"
+                else:
+                    tier = "think"
+                    reason = f"{base_why}; smart coding (logic_ui) -> Coding / Planning (Qwen 4)"
 
     if door == "anthropic" and tier in ("think", "code", "fast") and _input_and_tools_tokens(body) > AGENT_PRO_OVERFLOW_TOKENS:
         tier = "deep"

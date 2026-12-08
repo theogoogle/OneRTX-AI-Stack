@@ -80,7 +80,11 @@ class FakeLMStudio(BaseHTTPRequestHandler):
         slow = "SLOW" in text
         if self.path.startswith("/v1/chat/completions"):
             if not body.get("stream"):
-                content = '{"category": "fast", "web": false, "query": "", "weather": false}'
+                rf_name = ((body.get("response_format") or {}).get("json_schema") or {}).get("name") or ""
+                if rf_name == "unified_route":
+                    content = '{"tools": [], "route": "fast", "web": false, "weather": false, "place": "", "query": ""}'
+                else:
+                    content = '{"category": "fast", "web": false, "query": "", "weather": false}'
                 return self._send({"id": "x", "object": "chat.completion", "model": body["model"],
                                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
                                                 "finish_reason": "stop"}],
@@ -185,7 +189,7 @@ def main():
         check("anthropic stream (Claude Code UA)",
               lambda: post("/v1/messages", {"model": "local-fast", "stream": True, "max_tokens": 50, "messages": msg("hi")},
                            ua="claude-cli/2.1.0 (external, cli)"),
-              [{"source": "router internal", "tier": "web decide"},   # the web decision is a real model call too
+              [{"source": "router internal", "tier": "unified route", "model": router.SEMANTIC_ROUTER_MODEL},
                {"source": "request", "door": "anthropic", "client": "Claude Code", "input_tokens": 202,
                 "output_tokens": 44, "estimated": 0}])
         check("anthropic non-stream",
@@ -200,12 +204,12 @@ def main():
               lambda: (post("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": msg("SLOW")},
                             disconnect_after=600), time.sleep(1.5)),
               [{"source": "request", "model": "test-model", "estimated": 1}])
-        check("auto: labeller call counted as router internal, then the answer",
+        check("auto: unified router call counted once as router internal, then the answer",
               lambda: post("/v1/chat/completions", {"model": "auto", "stream": True,
                                                     "messages": msg("what is the capital of france")}),
-              [{"source": "router internal", "client": "router", "model": router.ROUTER_MODEL, "input_tokens": 11,
-                "output_tokens": 7},
-               {"source": "request", "door": "openai", "estimated": 0}], exact=False)
+              [{"source": "router internal", "client": "router", "tier": "unified route",
+                "model": router.SEMANTIC_ROUTER_MODEL, "input_tokens": 11, "output_tokens": 7},
+               {"source": "request", "door": "openai", "estimated": 0}])
 
         # the built-in Playwright browser loop talks to LM Studio directly: it records each step itself
         import northcua_harness
