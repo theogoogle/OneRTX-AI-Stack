@@ -85,17 +85,34 @@ def status():
         return 0, 0
 
 
+def _sys_vram_free_mb():
+    try:
+        dev = (json.loads(_get("/system_stats", timeout=1.0)).get("devices") or [{}])[0]
+        vf = dev.get("vram_free")
+        return int(vf) // 2**20 if isinstance(vf, (int, float)) and vf >= 0 else -1
+    except Exception:
+        return -1
+
+
 def free(wait_s=10.0, hold_mb=600):
-    """Ask ComfyUI to drop its models from VRAM and poll /system_stats until memory actually drains."""
+    """Ask ComfyUI to drop its models from VRAM and poll /system_stats until memory drains (PyTorch & comfy-aimdo)."""
+    before_free = _sys_vram_free_mb() if wait_s > 0 else -1
     try:
         _post("/free", {"unload_models": True, "free_memory": True}, timeout=30)
     except Exception:
         return False
-    deadline = time.time() + max(0.0, wait_s)
+    now = time.time()
+    deadline = now + max(0.0, wait_s)
+    aimdo_deadline = now + min(max(0.0, wait_s), 3.0)
     while time.time() < deadline:
         jobs, held = status()
         if jobs == 0 and held < hold_mb:
-            break
+            if 0 <= before_free < 4000 and time.time() < aimdo_deadline:
+                cur_free = _sys_vram_free_mb()
+                if cur_free < 0 or cur_free >= max(6000, before_free + 1000):
+                    break
+            else:
+                break
         time.sleep(0.25)
     return True
 

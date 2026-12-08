@@ -33,11 +33,11 @@ _PREF_CUE_RE = re.compile(
     r"(?:i|we) have \d+ (?:kids?|children|sons?|daughters?|dogs?|cats?|pets?)|"
     r"(?:my|our) (?:wife|husband|partner|son|daughter|kid|kids|child|children|baby|"
     r"dog|cat|pet|family|job|role|work|gpu|pc|setup|stack|budget|timezone|language|"
-    r"preferred|home|house|city|country)|"
+    r"preferred)|"
     r"je pr[eé]f[eè]re|je m['’]appelle|j['’]ai \d+ enfants?|retiens|souviens-toi|"
     r"n['’]oublie pas|toujours utiliser|ne jamais|j['’]habite|je vis [aà]|"
     r"je travaille (?:comme|chez|[aà])|mon (?:fils|mari|compagnon|travail|m[eé]tier|pc|gpu|chien|chat)|"
-    r"ma (?:femme|compagne|fille|famille|maison|ville)|notre (?:fils|fille|chien|chat|famille)|"
+    r"ma (?:femme|compagne|fille|famille)|notre (?:fils|fille|chien|chat|famille)|"
     r"(?:mes|nos) (?:enfants|chiens|chats)|appelle-moi|allergique)\b",
     re.I,
 )

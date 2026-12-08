@@ -192,9 +192,14 @@ def _drain_comfy_if_needed(comfy_dirty, reason_label):
             time.sleep(2)
             waited += 2
             jobs, held = comfy.status()
+        t_free = time.time()
         ok = comfy.free()
-        _log(f"{reason_label}: ComfyUI released {held} MB of VRAM after waiting {waited}s "
-             f"({'ok' if ok else 'ComfyUI not reachable'})")
+        drain_s = round(time.time() - t_free, 2)
+        _, after_held = comfy.status() if ok else (0, held)
+        vfree = comfy._sys_vram_free_mb() if (ok and hasattr(comfy, "_sys_vram_free_mb")) else -1
+        vf_note = f", gpu_free={vfree}MB" if vfree >= 0 else ""
+        _log(f"{reason_label}: ComfyUI free {held}->{after_held} MB VRAM{vf_note} "
+             f"(queue_wait={waited}s, drain={drain_s}s, {'ok' if ok else 'ComfyUI not reachable'})")
         with _gpu:
             _sidecar_probe_cache["comfy_at"] = time.time()
         return True

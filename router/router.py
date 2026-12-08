@@ -120,6 +120,8 @@ _model_state = {"at": 0.0, "models": {}}
 _health_avail_cache = {"at": 0.0, "comfy": False, "voice": False}
 _web_cache = OrderedDict()          # key -> (time, system text or None, info)
 _unified_route_cache = OrderedDict()  # (cat_hash, rec_tup, prev_hash, snip) -> (ts, result_dict)
+UNIFIED_FAIL_COOLDOWN_S = 15.0
+_unified_unhealthy = [0.0, ""]        # [monotonic_until, err_name] — avoids 3x 15s stalls per failing turn
 _last_owui_custom_tools = ()
 _owui_db_tools_cache = OrderedDict()  # cache_key -> (ts, catalog_tuple)
 _ORIG_HARNESS_DISCONNECTED = northcua_harness.socket_disconnected
@@ -437,6 +439,8 @@ def classify_unified(body, allow_fallback_catalog=False, extra_catalog=None, inc
         if hit and time.time() - hit[0] < ROUTE_CACHE_TTL_S:
             _unified_route_cache.move_to_end(ckey)
             return {**hit[1], "source": "cache"}
+        if time.monotonic() < _unified_unhealthy[0]:
+            return {**default_empty, "ms": 0, "source": f"unavailable:{_unified_unhealthy[1] or 'cooldown'}"}
 
     t_names = [n for n, _ in catalog]
     req_body = build_unified_route_request(t_names, cat_txt, rec_tup, prior, snip, time.strftime("%Y-%m-%d"))
@@ -448,7 +452,11 @@ def classify_unified(body, allow_fallback_catalog=False, extra_catalog=None, inc
         )
         ms = int((time.time() - t0) * 1000)
     except Exception as e:
-        return {**default_empty, "ms": int((time.time() - t0) * 1000), "source": f"unavailable:{e.__class__.__name__}"}
+        err_name = e.__class__.__name__
+        with _lock:
+            _unified_unhealthy[0] = time.monotonic() + UNIFIED_FAIL_COOLDOWN_S
+            _unified_unhealthy[1] = err_name
+        return {**default_empty, "ms": int((time.time() - t0) * 1000), "source": f"unavailable:{err_name}"}
 
     result = postprocess_unified_route(out, txt, snip, msgs, avail_names, t_names, prior, ms, write_query)
     with _lock:

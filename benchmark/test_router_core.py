@@ -773,6 +773,12 @@ class TestWave61HardeningContracts(unittest.TestCase):
              "Who is the current prime minister of France?", (), "fast", (), True),
             ({"tools": [], "route": "fast", "web": False, "weather": True, "place": "London", "query": ""},
              "Weather in London tomorrow", (), "fast", (), True),
+            ({"tools": [], "route": "fast", "web": True, "weather": False, "place": "", "query": "bitcoin price"},
+             "Build a dashboard of the latest bitcoin prices", (), "code_chat", (), False),
+            ({"tools": [], "route": "code_opencode", "web": False, "weather": False, "place": "", "query": ""},
+             "Crée une page HTML autonome de minuteur Pomodoro avec sons", (), "code_chat", (), False),
+            ({"tools": [], "route": "code_chat", "web": False, "weather": False, "place": "", "query": ""},
+             "Comment trier un dictionnaire Python par valeur ?", (), "code_quick", (), False),
         ]
         for raw, txt, av, exp_route, exp_tools, exp_web in cases:
             with self.subTest(txt=txt):
@@ -825,6 +831,20 @@ class TestWave61HardeningContracts(unittest.TestCase):
              patch.object(router.comfy_images.time, "sleep") as m_sleep:
             self.assertTrue(router.comfy_images.free(wait_s=5.0, hold_mb=600))
             self.assertEqual(m_sleep.call_count, 2)
+
+        # 5. Classifier failure cooldown: only ONE upstream call across /route-check + decide() + add_live_info()
+        clear_router_caches(router)
+        with patch.object(router, "_lmstudio_chat_call", side_effect=TimeoutError("cpu busy")) as m_llm, \
+             patch.object(router, "gpu_busy_with", return_value="qwen-image-2.1"), \
+             patch.object(router.web_search, "has_key", return_value=True), \
+             patch.object(router.web_search, "lookup", return_value=("WEB", {"web": "yes"})):
+            u1 = router.classify_unified(recency_body, include_tools=False)
+            t2, _, _ = router.decide(recency_body, "openai")
+            w3 = router.add_live_info(recency_body, "openai", t2, "r", router.MODELS["fast"])
+            self.assertEqual(m_llm.call_count, 1, "Failing turn must not retry classifier 3x")
+            self.assertTrue(u1["source"].startswith("unavailable:"))
+            self.assertEqual(t2, "fast")
+            self.assertIn("backstop", w3.get("web", ""))
 
 
 if __name__ == "__main__":

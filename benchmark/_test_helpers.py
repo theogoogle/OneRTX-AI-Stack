@@ -35,6 +35,9 @@ def clear_router_caches(router):
     if isinstance(mstate, dict):
         mstate["at"] = 0.0
         mstate["models"] = {}
+    unhealthy = getattr(router, "_unified_unhealthy", None)
+    if isinstance(unhealthy, list) and len(unhealthy) >= 2:
+        unhealthy[0], unhealthy[1] = 0.0, ""
 
 
 class FakeSock:
