@@ -846,6 +846,13 @@ class TestWave61HardeningContracts(unittest.TestCase):
             self.assertEqual(t2, "fast")
             self.assertIn("backstop", w3.get("web", ""))
 
+        # One-off bad JSON (ValueError) must NOT trigger the global 15s cooldown for other requests
+        clear_router_caches(router)
+        with patch.object(router, "_lmstudio_chat_call", side_effect=ValueError("bad json")):
+            u_bad = router.classify_unified(recency_body, include_tools=False)
+            self.assertEqual(u_bad["source"], "unavailable:ValueError")
+            self.assertEqual(router._unified_unhealthy[0], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

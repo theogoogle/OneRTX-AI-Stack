@@ -453,9 +453,10 @@ def classify_unified(body, allow_fallback_catalog=False, extra_catalog=None, inc
         ms = int((time.time() - t0) * 1000)
     except Exception as e:
         err_name = e.__class__.__name__
-        with _lock:
-            _unified_unhealthy[0] = time.monotonic() + UNIFIED_FAIL_COOLDOWN_S
-            _unified_unhealthy[1] = err_name
+        if isinstance(e, (TimeoutError, OSError, http.client.HTTPException)):
+            with _lock:
+                _unified_unhealthy[0] = time.monotonic() + UNIFIED_FAIL_COOLDOWN_S
+                _unified_unhealthy[1] = err_name
         return {**default_empty, "ms": int((time.time() - t0) * 1000), "source": f"unavailable:{err_name}"}
 
     result = postprocess_unified_route(out, txt, snip, msgs, avail_names, t_names, prior, ms, write_query)
