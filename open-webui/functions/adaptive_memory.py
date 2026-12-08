@@ -22,6 +22,22 @@ _SECRET_RE = re.compile(
     r"(?i)(?:sk-[A-Za-z0-9]{16,}|tvly-[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|AIza[0-9A-Za-z_-]{20,}|"
     r"GB\d{2}[A-Z]{4}\d{14}|\bpassword\s*[:=]\s*\S+|\bapi[_ ]?key\s*[:=]\s*\S+)"
 )
+_PREF_CUE_RE = re.compile(
+    r"\b(?:remember|keep in mind|note that|don['’]t forget|prefer(?:s|red|ence|ences)?|"
+    r"i prefer|we prefer|always use|never use|hate|dislike|allergic|allergy|diet|"
+    r"vegetarian|vegan|live in|based in|work as|i work at|call me|my name is|"
+    r"my (?:wife|husband|partner|son|daughter|kid|kids|child|children|job|role|work|"
+    r"gpu|pc|setup|stack|budget|timezone|language|preferred)|"
+    r"je pr[eé]f[eè]re|retiens|souviens-toi|n['’]oublie pas|toujours utiliser|ne jamais|"
+    r"j['’]habite|je vis [aà]|je travaille comme|mon (?:fils|travail|m[eé]tier|pc|gpu)|"
+    r"ma (?:femme|fille)|mes enfants|appelle-moi|allergique)\b",
+    re.I,
+)
+_GLOBAL_STYLE_RE = re.compile(
+    r"\b(?:prefers?|english|french|concise|brief|metric|imperial|tone|format|spelling|"
+    r"unit|units|british|fran[cç]ais|anglais|m[eé]trique|concis|style)\b",
+    re.I,
+)
 _EXTRACT_SCHEMA = {
     "type": "json_schema",
     "json_schema": {
@@ -49,26 +65,33 @@ def _last_user_text(messages: list[dict]) -> str:
 
 
 def _tokens(s: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]{3,}", (s or "").lower())}
+    return {w for w in re.findall(r"[a-z0-9à-öø-ÿ]{3,}", (s or "").lower())}
 
 
 def _rank_memories(memories: list[Any], query: str, limit: int, max_chars: int = 1500) -> list[str]:
     q_toks = _tokens(query)
-    scored = []
+    matched = []
+    global_style = []
     for m in memories:
         txt = str(getattr(m, "content", "") or "").strip()
         if not txt or _SECRET_RE.search(txt):
             continue
         m_toks = _tokens(txt)
         overlap = len(q_toks & m_toks)
-        updated = int(getattr(m, "updated_at", 0) or 0)
-        scored.append((overlap, updated, txt))
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        if overlap > 0:
+            updated = int(getattr(m, "updated_at", 0) or 0)
+            matched.append((overlap, updated, txt))
+        elif _GLOBAL_STYLE_RE.search(txt):
+            created = int(getattr(m, "created_at", 0) or 0)
+            global_style.append((created, txt))
+    matched.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    global_style.sort(key=lambda x: (x[0], x[1]))
+    ordered = [txt for _, _, txt in matched] + [txt for _, txt in global_style]
     picked = []
     used = 0
-    for _, _, txt in scored[: max(1, int(limit or 15))]:
+    for txt in ordered[: max(1, int(limit or 15))]:
         if used + len(txt) + 4 > max_chars:
-            break
+            continue
         picked.append(txt)
         used += len(txt) + 4
     return picked
@@ -197,7 +220,14 @@ class Filter:
         if not user_id:
             return body
         latest = _last_user_text(body.get("messages") or [])
-        if len(latest) < 20 or latest.startswith("### Task:") or _SECRET_RE.search(latest):
+        if (
+            len(latest) < 20
+            or len(latest) > 1200
+            or "```" in latest
+            or latest.startswith("### Task:")
+            or _SECRET_RE.search(latest)
+            or not _PREF_CUE_RE.search(latest)
+        ):
             return body
 
         task = asyncio.create_task(self._extract_and_store(user_id, latest))

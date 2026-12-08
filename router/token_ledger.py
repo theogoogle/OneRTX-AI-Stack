@@ -1,4 +1,4 @@
-﻿"""Token ledger: one CSV row per model request handled by the router, kept forever (router.log is trimmed to 7 days).
+"""Token ledger: one CSV row per model request handled by the router, kept forever (router.log is trimmed to 7 days).
 
 Written by router.py (every request it forwards, plus its own internal LM Studio calls) and by
 northcua_harness.py (the built-in Playwright browser loop, which talks to LM Studio directly).
@@ -7,13 +7,8 @@ No chat text is stored: only date, time, who asked, which model, token counts an
 Report:
     python -I token_ledger.py              totals + last 14 days + per model / client / source (last 30 days)
     python -I token_ledger.py --days 7     breakdowns over the last 7 days
-    python -I token_ledger.py --import-router-log
-                                           one-off: add the token counts router.log already holds from before the
-                                           ledger existed (safe to re-run: skipped once imported)
 """
 import csv
-import json
-import re
 import sys
 import threading
 
@@ -23,7 +18,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LEDGER = HERE / "token-usage.csv"
-ROUTER_LOG = HERE / "router.log"
 FIELDS = ["date", "time", "source", "client", "door", "tier", "model", "input_tokens", "output_tokens",
           "estimated", "tok_s", "seconds", "status", "user_agent"]
 _lock = threading.Lock()
@@ -87,7 +81,7 @@ def usage_counts(usage):
 def _rows():
     if not LEDGER.exists():
         return []
-    with LEDGER.open(newline="", encoding="utf-8") as f:
+    with LEDGER.open(newline="", encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
 
 
@@ -152,51 +146,9 @@ def report(days=30):
         print(f"{est} of {len(recent)} requests are estimates (no count from LM Studio: worked out from text length, request size or generation time).")
 
 
-# ---------------------------------------------------------------- one-off import from router.log
-LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\s+(\{.*\})\s*$")
-
-
-def import_router_log():
-    rows = _rows()
-    if any(r["source"] == "router.log import" for r in rows):
-        print("Already imported: nothing to do.")
-        return
-    cutoff = min((f"{r['date']} {r['time']}" for r in rows), default="9999")
-    found = []
-    with ROUTER_LOG.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            m = LOG_LINE.match(line)
-            if not m or f"{m.group(1)} {m.group(2)}" >= cutoff:
-                continue
-            try:
-                e = json.loads(m.group(3))
-            except ValueError:
-                continue
-            if not (e.get("input_tokens") or e.get("output_tokens")):
-                continue
-            found.append({"date": m.group(1), "time": m.group(2), "source": "router.log import",
-                          "client": "(before ledger)", "door": "", "tier": e.get("tier", ""),
-                          "model": e.get("model", ""), "input_tokens": int(e.get("input_tokens") or 0),
-                          "output_tokens": int(e.get("output_tokens") or 0), "estimated": 0,
-                          "tok_s": e.get("tok_s", ""), "seconds": e.get("seconds", ""),
-                          "status": str(e.get("status", ""))[:60], "user_agent": ""})
-    with _lock:
-        merged = sorted(found + rows, key=lambda r: (r["date"], r["time"]))
-        tmp = LEDGER.with_suffix(".csv.tmp")
-        with tmp.open("w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=FIELDS)
-            w.writeheader()
-            w.writerows(merged)
-        tmp.replace(LEDGER)
-    print(f"Imported {len(found)} request(s) from router.log (before {cutoff}).")
-
-
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if "--import-router-log" in args:
-        import_router_log()
-    else:
-        d = 30
-        if "--days" in args:
-            d = max(1, int(args[args.index("--days") + 1]))
-        report(d)
+    d = 30
+    if "--days" in args:
+        d = max(1, int(args[args.index("--days") + 1]))
+    report(d)

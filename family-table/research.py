@@ -125,7 +125,7 @@ def run_live_research(
     for key, q, topic, time_range, depth, count in queries:
         out["queries"].append({"bucket": key, "query": q, "topic": topic, "time_range": time_range, "depth": depth})
         try:
-            results, _imgs = ws.search_rich(q, count=count, depth=depth, topic=topic, time_range=time_range)
+            results, _imgs = ws.search_rich(q, count=count, depth=depth, topic=topic, time_range=time_range, fetch_images=False)
             out[key] = _filter_results(results, banned_terms=banned if key != "kid_news" else [], limit=count)
         except Exception as e:
             out[key] = [{"error": f"Search failed: {e}"}]

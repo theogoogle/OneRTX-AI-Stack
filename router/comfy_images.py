@@ -100,21 +100,43 @@ def vram_free_mb():
 
 def unload_lmstudio_gpu_models(log=print):
     """Unload every LM Studio model except the CPU-only ones (KEEP_IN_LMSTUDIO). Returns the identifiers unloaded."""
+    to_unload = None
     try:
-        ps = json.loads(subprocess.run([LMS, "ps", "--json"], capture_output=True, text=True, timeout=60,
-                                       creationflags=NO_WINDOW).stdout or "[]")
-    except Exception as e:
-        log(f"images: could not list LM Studio models: {e}")
+        with urllib.request.urlopen("http://127.0.0.1:1234/api/v0/models", timeout=2) as r:
+            payload = json.loads(r.read() or b"{}")
+        data = payload.get("data")
+        if isinstance(data, list):
+            to_unload = [
+                m.get("id") for m in data
+                if isinstance(m, dict) and m.get("state") == "loaded"
+                and m.get("id") and m.get("id") not in KEEP_IN_LMSTUDIO
+            ]
+    except Exception:
+        to_unload = None
+
+    if to_unload is None:
+        try:
+            ps = json.loads(subprocess.run([LMS, "ps", "--json"], capture_output=True, text=True, timeout=60,
+                                           creationflags=NO_WINDOW).stdout or "[]")
+        except Exception as e:
+            log(f"images: could not list LM Studio models: {e}")
+            return []
+        to_unload = []
+        for m in ps:
+            ident = m.get("identifier") or m.get("modelKey")
+            if ident and ident not in KEEP_IN_LMSTUDIO:
+                to_unload.append(ident)
+
+    if not to_unload:
         return []
+
     gone = []
-    for m in ps:
-        ident = m.get("identifier") or m.get("modelKey")
-        if ident and ident not in KEEP_IN_LMSTUDIO:
-            try:
-                subprocess.run([LMS, "unload", ident], capture_output=True, timeout=120, creationflags=NO_WINDOW)
-                gone.append(ident)
-            except Exception as e:
-                log(f"images: could not unload {ident}: {e}")
+    for ident in to_unload:
+        try:
+            subprocess.run([LMS, "unload", ident], capture_output=True, timeout=120, creationflags=NO_WINDOW)
+            gone.append(ident)
+        except Exception as e:
+            log(f"images: could not unload {ident}: {e}")
     return gone
 
 

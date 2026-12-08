@@ -13,9 +13,10 @@ Idempotent: fixed chat and message ids, rewritten in place on every run (only to
 webui.db while Open WebUI runs (WAL mode, short transactions, 15 s busy timeout); chats are dual-written like Open WebUI
 does (chat.chat JSON history + chat_message rows). start-llm-stack.ps1 (step 7) runs it every 10 minutes.
 
-    python -I token_openwebui.py          sync now and print what was written
+    python -I token_openwebui.py          sync changed months and print what was written
+    python -I token_openwebui.py --force  ignore cached state and rewrite all months
 """
-import csv
+import hashlib
 import json
 import os
 import sqlite3
@@ -31,6 +32,7 @@ sys.path.insert(0, str(HERE))
 import token_ledger  # noqa: E402
 
 WEBUI_DB = Path(os.path.expandvars(r"%USERPROFILE%\AI\open-webui\data\webui.db"))
+STATE_FILE = token_ledger.LEDGER.with_name("token-openwebui-state.json")
 NS = uuid.UUID("8f0c7a52-3d0e-4c39-9a51-6f7d2b1e0a11")   # fixed namespace -> stable ids
 
 
@@ -55,20 +57,37 @@ def _totals():
     return months
 
 
-def _fmt(n):
-    return f"{n:,}".replace(",", " ")
-
-
 def _content(day, model, g):
     clients = ", ".join(f"{c} {n}" for c, n in sorted(g["clients"].items(), key=lambda kv: -kv[1]))
     est = f" ({g['est']} estimated)" if g["est"] else ""
-    return (f"**{day} · {model}**: {g['n']} model calls{est}, {_fmt(g['in'])} input + {_fmt(g['out'])} output tokens.\n\n"
+    return (f"**{day} · {model}**: {g['n']} model calls{est}, {token_ledger._n(g['in'])} input + {token_ledger._n(g['out'])} output tokens.\n\n"
             f"Callers: {clients}.\n\n_Written by the router from token-usage.csv for Analytics. Not a real conversation._")
 
 
-def sync(verbose=False):
-    if not WEBUI_DB.exists():
+def _load_state():
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_state(state):
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def sync(verbose=False, force=False):
+    if not WEBUI_DB.exists() or not token_ledger.LEDGER.exists():
         return 0
+    st = token_ledger.LEDGER.stat()
+    state = _load_state()
+    if not force and state.get("mtime_ns") == st.st_mtime_ns and state.get("size") == st.st_size:
+        return 0
+    prev_hashes = state.get("month_hashes") if isinstance(state.get("month_hashes"), dict) else {}
     months = _totals()
     db = sqlite3.connect(str(WEBUI_DB), timeout=15)
     try:
@@ -79,6 +98,7 @@ def sync(verbose=False):
         user_id = users[0][0]
         now = int(time.time())
         written = 0
+        new_hashes = {}
         for month, days in sorted(months.items()):
             chat_id = str(uuid.uuid5(NS, f"token-ledger-{month}"))
             start = int(datetime.strptime(month + "-01 00:01", "%Y-%m-%d %H:%M").timestamp())
@@ -109,6 +129,12 @@ def sync(verbose=False):
             chat = {"id": chat_id, "title": title, "models": models,
                     "history": {"currentId": prev, "messages": history}, "messages": linear,
                     "files": [], "tags": [], "timestamp": start * 1000}
+            month_hash = hashlib.sha256(
+                json.dumps(chat, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            new_hashes[month] = month_hash
+            if not force and prev_hashes.get(month) == month_hash:
+                continue
             with db:   # one short transaction per month
                 db.execute(
                     "INSERT INTO chat (id, user_id, title, created_at, updated_at, archived, chat, pinned, meta, "
@@ -133,12 +159,13 @@ def sync(verbose=False):
             if verbose:
                 tin = sum(g["in"] for g in days.values())
                 tout = sum(g["out"] for g in days.values())
-                print(f"Token ledger {month}: {len(days)} day/model replies, {_fmt(tin)} input + {_fmt(tout)} output tokens")
+                print(f"Token ledger {month}: {len(days)} day/model replies, {token_ledger._n(tin)} input + {token_ledger._n(tout)} output tokens")
+        _save_state({"mtime_ns": st.st_mtime_ns, "size": st.st_size, "month_hashes": new_hashes})
         return written
     finally:
         db.close()
 
 
 if __name__ == "__main__":
-    n = sync(verbose=True)
+    n = sync(verbose=True, force="--force" in sys.argv[1:])
     print(f"{n} chat_message rows written to {WEBUI_DB.name}")

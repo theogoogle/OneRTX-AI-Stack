@@ -5,11 +5,10 @@ Live web information for the router. Standard library only.
     query (or names the place for a weather forecast).
   - search(): Tavily (https://tavily.com, free plan: 1,000 credits a month; "advanced" depth = 2 credits).
     Key: %USERPROFILE%\\AI\\secrets\\tavily_api_key.txt
-  - weather(): Open-Meteo (free, no key): exact daily forecast instead of search snippets.
+  - weather_rich(): Open-Meteo (free, no key): exact daily forecast instead of search snippets.
   - context_block(): the text the router adds to the system prompt, with numbered sources.
 """
 import concurrent.futures
-import copy
 import html
 import ipaddress
 import json
@@ -75,8 +74,9 @@ WMO = {0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast", 45:
        96: "thunderstorm with hail", 99: "thunderstorm with heavy hail"}
 
 _lock = threading.Lock()
-_cache = {}            # (conversation key, message hash) -> (time, result) so tool-call rounds do not search again
-CACHE_S = 900
+CACHE_S = 900          # read by router.py for _web_cache TTL
+_GEOCODE_CACHE = {}    # normalized place -> Open-Meteo geocoding dict (bounded to _GEOCODE_CACHE_MAX)
+_GEOCODE_CACHE_MAX = 256
 
 
 def today_text():
@@ -278,8 +278,6 @@ def _fetch_article_og_image(result_item: dict, idx: int, timeout: float = 2.0) -
     yt_m = YOUTUBE_ID_RE.search(page_url)
     if yt_m:
         return {"url": f"https://i.ytimg.com/vi/{yt_m.group(1)}/hqdefault.jpg", "description": desc}
-    if not _is_public_https_url(page_url):
-        return None
     hdrs = {
         "User-Agent": IMAGE_PROBE_UA,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
@@ -314,17 +312,34 @@ def extract_article_og_images(results: list[dict], max_pages: int = 5, timeout: 
     targets = [(i, r) for i, r in enumerate((results or [])[:max_pages], 1) if (r or {}).get("url")]
     if not targets:
         return []
+    deadline = time.monotonic() + max(0.5, float(timeout) + 0.6)
+
+    def _run_og(item_r, idx):
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return None
+        return _fetch_article_og_image(item_r, idx, timeout=min(float(timeout), rem))
+
     found = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
-        futs = [pool.submit(_fetch_article_og_image, r, i, timeout) for i, r in targets]
-        for fut in futs:
-            try:
-                item = fut.result(timeout=timeout + 0.6)
-            except Exception:
-                item = None
-            if item:
-                found.append(item)
-    return found
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(targets)))
+    try:
+        futs = {pool.submit(_run_og, r, i): i for i, r in targets}
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=max(0.05, deadline - time.monotonic())):
+                idx = futs[fut]
+                try:
+                    item = fut.result()
+                except Exception:
+                    item = None
+                if item:
+                    found.append((idx, item))
+                if time.monotonic() >= deadline:
+                    break
+        except concurrent.futures.TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [item for _, item in sorted(found, key=lambda x: x[0])]
 
 
 def _is_public_ip(ip_obj) -> bool:
@@ -388,13 +403,18 @@ def safe_open_public_https(
     """Open a public HTTPS URL while revalidating EVERY redirect hop against `_is_public_https_url`."""
     cur_url = str(url or "").strip()
     seen: set[str] = set()
+    budget = max(0.05, float(timeout))
+    deadline = time.monotonic() + budget
     for _ in range(max_redirects + 1):
         if cur_url in seen or not _is_public_https_url(cur_url):
             raise urllib.error.URLError(f"Blocked non-public or cyclic URL: {cur_url[:120]}")
         seen.add(cur_url)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(f"Timed out fetching {cur_url[:120]}")
         req = urllib.request.Request(cur_url, headers=dict(headers or {}))
         try:
-            return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+            return _NO_REDIRECT_OPENER.open(req, timeout=min(budget, remaining))
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307, 308):
                 loc = (e.headers.get("Location") or "").strip()
@@ -404,10 +424,7 @@ def safe_open_public_https(
                     pass
                 if not loc:
                     raise
-                next_url = urllib.parse.urljoin(cur_url, loc)
-                if not _is_public_https_url(next_url):
-                    raise urllib.error.URLError(f"Blocked unsafe redirect target: {next_url[:120]}")
-                cur_url = next_url
+                cur_url = urllib.parse.urljoin(cur_url, loc)
                 continue
             raise
     raise urllib.error.URLError("Too many redirects")
@@ -421,8 +438,6 @@ def _normalize_md_image_url(url: str) -> str:
 def _probe_single_image(item: dict, timeout: float = 2.5) -> dict | None:
     url = _normalize_md_image_url(item["url"])
     item = {**item, "url": url}
-    if not _is_public_https_url(url):
-        return None
     # Match a real browser cross-origin `<img src="...">` GET (no `Range` header + external `Referer`) so CDNs/WAFs
     # that hotlink-block or return 403 on standard image loads are rejected here instead of failing in the browser.
     hdrs = {
@@ -448,8 +463,7 @@ def _probe_single_image(item: dict, timeout: float = 2.5) -> dict | None:
         return None
 
 
-def verify_images(raw_images, max_keep: int = 5, timeout: float = 2.5) -> list[dict]:
-    """Filter & verify candidate image URLs from Tavily + article og:image tags in parallel."""
+def _prepare_image_candidates(raw_images, limit: int = 12) -> list[dict]:
     candidates = []
     seen = set()
     for raw in raw_images or []:
@@ -464,37 +478,155 @@ def verify_images(raw_images, max_keep: int = 5, timeout: float = 2.5) -> list[d
             continue
         seen.add(url)
         candidates.append({"url": url, "description": desc})
-        if len(candidates) >= 12:
+        if len(candidates) >= limit:
             break
+    return candidates
+
+
+def verify_images(raw_images, max_keep: int = 5, timeout: float = 2.5) -> list[dict]:
+    """Filter & verify candidate image URLs from Tavily + article og:image tags in parallel."""
+    candidates = _prepare_image_candidates(raw_images, limit=12)
     if not candidates:
         return []
+    deadline = time.monotonic() + max(0.5, float(timeout) + 0.5)
+
+    def _run_probe(cand):
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return None
+        return _probe_single_image(cand, min(float(timeout), rem))
+
     verified = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
-        futs = [pool.submit(_probe_single_image, c, timeout) for c in candidates]
-        for fut in futs:
-            try:
-                ok_item = fut.result(timeout=timeout + 0.8)
-            except Exception:
-                ok_item = None
-            if ok_item:
-                verified.append(ok_item)
-                if len(verified) >= max_keep:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(candidates)))
+    try:
+        futs = {pool.submit(_run_probe, c): idx for idx, c in enumerate(candidates)}
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=max(0.05, deadline - time.monotonic())):
+                idx = futs[fut]
+                try:
+                    ok_item = fut.result()
+                except Exception:
+                    ok_item = None
+                if ok_item:
+                    verified.append((idx, ok_item))
+                    if len(verified) >= max_keep:
+                        break
+                if time.monotonic() >= deadline:
                     break
-    return verified
+        except concurrent.futures.TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [item for _, item in sorted(verified, key=lambda x: x[0])[:max_keep]]
 
 
-def search_rich(query, count=MAX_RESULTS, depth=SEARCH_DEPTH, topic="general", time_range=None):
-    """Query Tavily with zero-extra-credit `include_images` + article `og:image` enrichment; returns `(results, verified_images)`."""
+def _collect_verified_images(
+    results: list[dict],
+    tavily_raw_imgs: list,
+    max_pages: int = 5,
+    max_keep: int = 5,
+    budget_s: float = 3.0,
+) -> list[dict]:
+    """Pipeline article `og:image` fetches and Tavily image probes under ONE shared wall-clock deadline."""
+    targets = [(i, r) for i, r in enumerate((results or [])[:max_pages], 1) if (r or {}).get("url")]
+    tavily_cands = _prepare_image_candidates(tavily_raw_imgs, limit=10)
+    if not targets and not tavily_cands:
+        return []
+    deadline = time.monotonic() + max(0.5, float(budget_s))
+
+    def _og_and_probe(item_r, idx):
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return None
+        og = _fetch_article_og_image(item_r, idx, timeout=min(2.0, rem))
+        if not og:
+            return None
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return None
+        return _probe_single_image(og, min(2.0, rem))
+
+    def _probe_tavily(cand):
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return None
+        return _probe_single_image(cand, min(2.5, rem))
+
+    og_verified = []
+    og_urls = set()
+    tavily_verified = []
+    tavily_urls = set()
+    og_pending = len(targets)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(targets) + len(tavily_cands)))
+    try:
+        futs = {}
+        for idx, r in targets:
+            futs[pool.submit(_og_and_probe, r, idx)] = ("og", idx)
+        for t_idx, cand in enumerate(tavily_cands):
+            futs[pool.submit(_probe_tavily, cand)] = ("tavily", t_idx)
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=max(0.05, deadline - time.monotonic())):
+                kind, order = futs[fut]
+                if kind == "og":
+                    og_pending -= 1
+                try:
+                    ok_item = fut.result()
+                except Exception:
+                    ok_item = None
+                if ok_item:
+                    u = ok_item["url"]
+                    if kind == "og":
+                        if u not in og_urls:
+                            og_urls.add(u)
+                            og_verified.append((order, ok_item))
+                    else:
+                        if u not in tavily_urls:
+                            tavily_urls.add(u)
+                            tavily_verified.append((order, ok_item))
+                if len(og_verified) >= max_keep:
+                    break
+                if og_pending == 0:
+                    extra_tavily = sum(1 for u in tavily_urls if u not in og_urls)
+                    if len(og_verified) + extra_tavily >= max_keep:
+                        break
+                if time.monotonic() >= deadline:
+                    break
+        except concurrent.futures.TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    # Prefer article-matched og:image hero photos first (exact [1]..[5] story match), followed by Tavily's image pool
+    merged = []
+    seen_out = set()
+    for _, item in sorted(og_verified, key=lambda x: x[0]):
+        if item["url"] not in seen_out:
+            seen_out.add(item["url"])
+            merged.append(item)
+            if len(merged) >= max_keep:
+                return merged
+    for _, item in sorted(tavily_verified, key=lambda x: x[0]):
+        if item["url"] not in seen_out:
+            seen_out.add(item["url"])
+            merged.append(item)
+            if len(merged) >= max_keep:
+                return merged
+    return merged
+
+
+def search_rich(query, count=MAX_RESULTS, depth=SEARCH_DEPTH, topic="general", time_range=None, fetch_images: bool = True):
+    """Query Tavily with optional zero-extra-credit `include_images` + article `og:image` enrichment; returns `(results, verified_images)`."""
     key = KEY_FILE.read_text(encoding="utf-8").strip()
     topic = "news" if topic == "news" else "general"
+    want_imgs = bool(fetch_images)
     body = {
         "query": query[:400],
         "topic": topic,
         "search_depth": depth,
         "max_results": count,
         "chunks_per_source": 3,
-        "include_images": True,
-        "include_image_descriptions": True,
+        "include_images": want_imgs,
+        "include_image_descriptions": want_imgs,
         "include_usage": True,
     }
     if topic == "general":
@@ -513,28 +645,37 @@ def search_rich(query, count=MAX_RESULTS, depth=SEARCH_DEPTH, topic="general", t
         }
         for r in data.get("results", [])
     ]
-    # Prefer article-matched og:image hero photos first (exact [1]..[5] story match), followed by Tavily's image pool
-    og_imgs = extract_article_og_images(results, max_pages=5)
-    raw_imgs = list(og_imgs) + list(data.get("images") or [])
+    if not want_imgs:
+        return results, []
+    tavily_raw = list(data.get("images") or [])
     for r in data.get("results", []):
         for r_img in r.get("images") or []:
-            raw_imgs.append(r_img if isinstance(r_img, dict) else {"url": str(r_img), "description": r.get("title", "")})
-    images = verify_images(raw_imgs, max_keep=5) if raw_imgs else []
+            tavily_raw.append(r_img if isinstance(r_img, dict) else {"url": str(r_img), "description": r.get("title", "")})
+    images = _collect_verified_images(results, tavily_raw, max_pages=5, max_keep=5, budget_s=3.0)
     return results, images
 
 
 def search(query, count=MAX_RESULTS, depth=SEARCH_DEPTH):
-    results, _ = search_rich(query, count=count, depth=depth)
+    results, _ = search_rich(query, count=count, depth=depth, fetch_images=False)
     return results
 
 
 def weather_rich(place):
     place = (place or DEFAULT_PLACE).strip()
-    q = urllib.parse.urlencode({"name": place.split(",")[0], "count": 1, "language": "en", "format": "json"})
-    geo = _http_json(f"https://geocoding-api.open-meteo.com/v1/search?{q}").get("results") or []
-    if not geo:
-        raise LookupError(f"place not found: {place}")
-    g = geo[0]
+    place_query = place.split(",")[0].strip() or DEFAULT_PLACE
+    cache_k = place_query.lower()
+    with _lock:
+        g = _GEOCODE_CACHE.get(cache_k)
+    if g is None:
+        q = urllib.parse.urlencode({"name": place_query, "count": 1, "language": "en", "format": "json"})
+        geo = _http_json(f"https://geocoding-api.open-meteo.com/v1/search?{q}").get("results") or []
+        if not geo:
+            raise LookupError(f"place not found: {place}")
+        g = geo[0]
+        with _lock:
+            if len(_GEOCODE_CACHE) >= _GEOCODE_CACHE_MAX and cache_k not in _GEOCODE_CACHE:
+                _GEOCODE_CACHE.pop(next(iter(_GEOCODE_CACHE)))
+            _GEOCODE_CACHE[cache_k] = g
     q = urllib.parse.urlencode({
         "latitude": g["latitude"], "longitude": g["longitude"], "timezone": "auto", "forecast_days": 7,
         "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,precipitation",
@@ -593,11 +734,6 @@ def weather_rich(place):
         "daily": daily_meta,
     }
     return "\n".join(lines), url, name, card_meta
-
-
-def weather(place):
-    lines_txt, url, name, _ = weather_rich(place)
-    return lines_txt, url, name
 
 
 def context_block(kind, payload, query="", images=None, rich_citations=False, for_slides=False):
@@ -681,16 +817,6 @@ def context_block(kind, payload, query="", images=None, rich_citations=False, fo
 
 def lookup(cache_key, decision, on_status=None, rich_citations=False, user_message="", for_slides=False):
     """Runs the lookup the decision asks for. Returns (system text or None, log info)."""
-    full_key = f"{cache_key}|rc={int(bool(rich_citations))}|fs={int(bool(for_slides))}"
-    with _lock:
-        hit = _cache.get(full_key)
-        if hit and time.time() - hit[0] < CACHE_S:
-            info_copy = copy.deepcopy(hit[1][1])
-            info_copy["cached"] = True
-            ui_cached = info_copy.get("_ui") or {}
-            if on_status and ui_cached.get("status_done"):
-                on_status(ui_cached["status_done"])
-            return hit[1][0], info_copy
     t = time.time()
     try:
         if decision.get("weather"):
@@ -719,6 +845,8 @@ def lookup(cache_key, decision, on_status=None, rich_citations=False, user_messa
             opts = infer_search_options(user_message, q)
             topic = decision.get("topic") or opts["topic"]
             time_range = decision.get("time_range") or opts["time_range"]
+            visual_topic = is_visual_query(f"{user_message} {q}")
+            want_images = bool(for_slides) or visual_topic
             if on_status:
                 on_status(
                     rich_ui.status_event(
@@ -728,7 +856,7 @@ def lookup(cache_key, decision, on_status=None, rich_citations=False, user_messa
                         queries=[q] if q else None,
                     )
                 )
-            results, images = search_rich(q, topic=topic, time_range=time_range)
+            results, images = search_rich(q, topic=topic, time_range=time_range, fetch_images=want_images)
             items = [{"link": r["url"], "title": r["title"] or r["url"]} for r in results if r.get("url")]
             done_st = rich_ui.status_event(
                 f"Searched {len(items)} site{'s' if len(items) != 1 else ''}"
@@ -744,7 +872,7 @@ def lookup(cache_key, decision, on_status=None, rich_citations=False, user_messa
                 "sources": rich_ui.source_events_for_search(results),
                 "embed_html": None,
                 "verified_images": [] if for_slides else images,
-                "visual_topic": False if for_slides else is_visual_query(f"{user_message} {q}"),
+                "visual_topic": False if for_slides else visual_topic,
                 "status_done": done_st,
             }
             out = (
@@ -764,10 +892,6 @@ def lookup(cache_key, decision, on_status=None, rich_citations=False, user_messa
             on_status(rich_ui.status_event("⚠️ Live lookup unavailable, answering directly", done=True))
         return None, {"web": f"failed: {e.__class__.__name__}: {e}"[:200]}
     out[1]["web_seconds"] = round(time.time() - t, 1)
-    with _lock:
-        _cache[full_key] = (time.time(), copy.deepcopy(out))
-        for k in [k for k, v in _cache.items() if time.time() - v[0] > CACHE_S]:
-            _cache.pop(k, None)
     return out
 
 

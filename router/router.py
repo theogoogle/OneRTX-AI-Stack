@@ -671,6 +671,7 @@ CPU_LOAD = {ROUTER_MODEL: ("lfm3-1.7b", 16384, "lmstudio-community/LFM3-1.7B-GGU
             FLASH_MODEL: ("qwen3.5-4b", 32768, "unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")}
 KEEPER_EVERY_S = 60
 _keeper_lock = threading.Lock()
+_cpu_manual_verified = set()
 
 
 def _invalidate_model_state():
@@ -690,24 +691,58 @@ def _cached_sidecar_available():
     return comfy_ok, voice_ok
 
 
-def ensure_cpu_models(why):
-    """Load any missing CPU model; replace a JIT copy (it has a TTL) by a manual one when it is idle."""
+def _http_loaded_model_ids(timeout=2.0):
+    """Return the set of loaded LM Studio model IDs via /api/v0/models, or None on error."""
+    conn = http.client.HTTPConnection(LMSTUDIO_HOST, LMSTUDIO_PORT, timeout=timeout)
+    try:
+        conn.request("GET", "/api/v0/models")
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return None
+        data = json.loads(raw).get("data")
+        if not isinstance(data, list):
+            return None
+        return {m["id"] for m in data if isinstance(m, dict) and m.get("state") == "loaded" and m.get("id")}
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def ensure_cpu_models(why="keeper"):
+    """Load any missing CPU model; replace a JIT/wrong-GGUF copy by a manual one when it is idle."""
     with _keeper_lock:
+        if why != "startup" and all(ident in _cpu_manual_verified for ident in CPU_LOAD):
+            loaded_ids = _http_loaded_model_ids()
+            if loaded_ids is not None:
+                missing = [ident for ident in CPU_LOAD if ident not in loaded_ids]
+                if not missing:
+                    return
+                for ident in missing:
+                    _cpu_manual_verified.discard(ident)
+            else:
+                _cpu_manual_verified.clear()
         try:
-            ps = json.loads(subprocess.run([comfy_images.LMS, "ps", "--json"], capture_output=True, text=True,
-                                           timeout=60, creationflags=0x08000000).stdout or "[]")
+            proc = subprocess.run([comfy_images.LMS, "ps", "--json"], capture_output=True, text=True,
+                                  timeout=60, creationflags=0x08000000)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-200:])
+            ps = json.loads(proc.stdout or "[]")
         except Exception as e:
             log(f"keeper ({why}): could not list LM Studio models: {e}")
             return
         loaded = {m.get("identifier"): m for m in ps}
         for ident, (key, ctx, path) in CPU_LOAD.items():
             m = loaded.get(ident)
-            if m and not m.get("ttlMs"):
-                continue                                # loaded manually: fine
+            if m and m.get("ttlMs") is None and m.get("path") == path:
+                _cpu_manual_verified.add(ident)
+                continue                                # loaded manually with expected GGUF: fine
+            _cpu_manual_verified.discard(ident)
             with _gpu:
                 busy = _cpu_model_inflight.get(ident, 0)
             if m and (busy or m.get("status") != "idle"):
-                continue                                # a JIT copy in use: replace it later
+                continue                                # a JIT/wrong copy in use: replace it later
             if m:
                 subprocess.run([comfy_images.LMS, "unload", ident], capture_output=True, timeout=120,
                                creationflags=0x08000000)
@@ -716,14 +751,19 @@ def ensure_cpu_models(why):
                                creationflags=0x08000000)
             result = "ok" if r.returncode == 0 else "FAILED: " + " ".join((r.stderr or r.stdout).split())[-200:]
             if r.returncode == 0:
-                after = json.loads(subprocess.run([comfy_images.LMS, "ps", "--json"], capture_output=True, text=True,
-                                                  timeout=60, creationflags=0x08000000).stdout or "[]")
-                got = next((x.get("path") for x in after if x.get("identifier") == ident), None)
+                after_proc = subprocess.run([comfy_images.LMS, "ps", "--json"], capture_output=True, text=True,
+                                            timeout=60, creationflags=0x08000000)
+                after = json.loads(after_proc.stdout or "[]") if after_proc.returncode == 0 else []
+                loaded_m = next((x for x in after if x.get("identifier") == ident), None)
+                got = loaded_m.get("path") if loaded_m else None
                 if got != path:
                     subprocess.run([comfy_images.LMS, "unload", ident], capture_output=True, timeout=120,
                                    creationflags=0x08000000)
                     result = f"FAILED: key {key} loaded {got}, expected {path}; unloaded it"
-            log(f"keeper ({why}): {'replaced the JIT copy of' if m else 'reloaded'} {ident} on the CPU ({result})")
+                elif loaded_m and loaded_m.get("ttlMs") is None:
+                    _cpu_manual_verified.add(ident)
+            action = ("replaced the JIT copy of" if m.get("ttlMs") is not None else "replaced the wrong copy of") if m else "reloaded"
+            log(f"keeper ({why}): {action} {ident} on the CPU ({result})")
             _invalidate_model_state()
 
 

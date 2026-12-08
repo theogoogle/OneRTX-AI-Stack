@@ -141,7 +141,7 @@ def _gather_sources(topic: str, queries: list[str]) -> list[dict[str, Any]]:
 
     for q in queries[:4]:
         try:
-            res, _imgs = web_search.search_rich(q, count=5, depth="basic", topic=s_topic, time_range=t_range)
+            res, _imgs = web_search.search_rich(q, count=5, depth="basic", topic=s_topic, time_range=t_range, fetch_images=False)
         except Exception:
             continue
         for r in res or []:
