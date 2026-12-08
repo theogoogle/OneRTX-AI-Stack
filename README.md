@@ -16,8 +16,8 @@ flowchart TD
     Clients["Clients: Open WebUI (:8282) · Mobile (Tailscale) · Open Code · Claude Code · OpenAI SDKs"] --> Router["Smart Router (:4000, Python 3.12 stdlib)"]
 
     subgraph CPU["Always-Loaded CPU Models (Zero GPU Swap)"]
-        LFM["lfm3-1.7b Q8_0 (16K): Housekeeping & Coding Shape"]
-        Q4B["qwen3.5-4b UD-Q4_K_XL (32K): Dynamic Tool Router, Web Search Classifier, CPU Flash & Memory"]
+        LFM["lfm3-1.7b Q8_0 (16K): Isolated Housekeeping (Titles, Tags, Follow-Ups)"]
+        Q4B["qwen3.5-4b UD-Q4_K_XL (32K): Unified 5-Way Router (206/206), CPU Flash & Memory"]
     end
 
     subgraph GPU["Single-Slot 12 GB GPU Pool (Swap-Guarded)"]
@@ -86,13 +86,13 @@ powershell -ExecutionPolicy Bypass -File %USERPROFILE%\.lmstudio\scripts\start-l
 
 ## What It Can Do
 
-- **Dynamic Zero-Hardcoding Semantic Tool Routing (`50/50` benchmarked on `qwen3.5-4b`):** Automatically discovers Open WebUI custom tools and their docstrings at runtime (with `0/14` negative false positives and `3/3` on unseen tools) and shares the cached decision across `/route-check`, `decide()`, live web filtering, thinking budgets, and tool trimming.
-- **2-Axis Smart Coding Router + Smart Warm-Stay + Native OpenCode Dispatch:** Short coding Q&A and everyday `Smart` turns stay fast on warm non-thinking **Qwen4 35B-A3B** (zero VRAM swap) or **Gemma 4 12B** on cold GPU; single-file logic/UI apps, complex reasoning, and 3D/physics simulations run on **Qwen4 35B-A3B (`UD-Q4_K_XL` + `mmproj-BF16`, `262K` ctx, `q8_0` KV)** with `16K` `<think>`; multi-file repos and test-verified builds automatically dispatch to **🧑‍💻 Open Code** (`262K` ctx, `8K` per-turn think cap) via `/route-check`.
-- **Up-to-Date Live Web Search & Weather (`50/50` benchmarked on `qwen3.5-4b`):** Triggers automatically for news, local events, schedules, prices, and fast-moving AI/software/hardware comparisons while keeping timeless science/CS theory offline. Renders verified news photos, clickable favicon citations, and 7-day **Open-Meteo** weather cards in Open WebUI.
-- **HTML App Server + Headless Chromium Self-Repair:** Complete HTML/JS outputs save automatically to `:4001`, run through `html_check.js` in headless Chromium, auto-repair JS/overlay errors in 1 surgical `SEARCH/REPLACE` pass, and use surgical diff patches for follow-ups.
-- **Computer Use (`NorthCUA-Nano 9B`):** Persistent Playwright browser control (`:8931`/`:8932` with page compression) and native Windows 11 desktop automation (`:8933`) guarded by an on-screen Allow/Deny popup, capture-excluded border HUD, and hardware `STOP` / `F8` emergency stop.
+- **Unified Static-Prefix 5-Way Router (`206/206 = 100%` benchmarked on `qwen3.5-4b`):** One invariant-prefix CPU call (with a 60 s shared cache across `/route-check`, `decide()`, and live web filtering — `web_decision_ms: 0` downstream, zero GPU KV-cache wipes) handles dynamic Open WebUI tool discovery (`58/58`, `0/22` false positives, `3/3` unseen tools), coding/OpenCode shape (`32/32`), general reasoning tier (`36/36`), live web/weather classification (`50/50`), multi-turn follow-ups (`15/15`), and search query writing (`15/15`).
+- **Smart Warm-Stay + Native OpenCode Dispatch:** Everyday `Smart` turns and quick coding Q&A stay fast on warm non-thinking **Qwen4 35B-A3B** (zero VRAM swap, `warm-qwen4` badge, analytical vision auto-promoted to `deep`) or **Gemma 4 12B** on cold GPU; single-file logic/UI apps, complex reasoning, and 3D/physics simulations run on **Qwen4 35B-A3B (`UD-Q4_K_XL` + `mmproj-BF16`, `262K` ctx, `q8_0` KV)** with `16K` `<think>`; multi-file repos and test-verified builds automatically dispatch to **🧑‍💻 Open Code** (`262K` ctx, `8K` per-turn think cap) via `/route-check`.
+- **Up-to-Date Live Web Search & Weather (`50/50` benchmarked on `qwen3.5-4b`):** Triggers automatically for news, local events, schedules, prices, and fast-moving AI/software/hardware comparisons while keeping timeless science/CS theory offline. Uses pipelined 3.0 s wall-clock image collection (skipped on text/research calls), clickable favicon citations, 7-day **Open-Meteo** weather cards, and standalone `custom.css` (`10–21 ms` Open WebUI boot patching).
+- **HTML App Server + Adaptive Headless Chromium Self-Repair:** Complete HTML/JS outputs save automatically to `:4001`, run through adaptive `html_check.js` in headless Chromium (55%–70% faster), auto-repair JS/overlay errors in 1 surgical `SEARCH/REPLACE` pass, and use surgical diff patches for follow-ups.
+- **Computer Use (`NorthCUA-Nano 9B`):** Persistent Playwright browser control (`:8931`/`:8932` with page compression, transient LLM retry, and loop guards) and native Windows 11 desktop automation (`:8933` `ExclusiveServer`) guarded by an on-screen Allow/Deny popup, capture-excluded border HUD, Win32 Kill-On-Close Job Objects, and hardware `STOP` / `F8` emergency stop.
 - **Local Images, Voice Cloning & Slide Studios:** ComfyUI (`Qwen-Image-2.1`) generation & conversational photo editing; `Qwen3-TTS` / `Chatterbox` EN/FR voice cloning; fast JSON-based `Simple Deck` (`.pptx`) and Vision-QA polished `Advanced Deck`; plus private **Deep Research**, **Live Market & Finance**, **Smart Visuals**, **YouTube Transcript**, **Word/PDF Export**, **Google Workspace**, and **Adaptive Long-Term Memory**.
-- **Built-in Reliability & Security:** VRAM swap guard (never runs two GPU models concurrently), CPU **⚡ Flash (CPU)** GPU-busy fallback, streaming parallel tool-call loop guard, empty-after-thinking recovery, instant client-disconnect abort, `local_guard` SSRF/DNS-rebinding protection (`127.0.0.1` only), and a CSV Token Ledger synced to Open WebUI Analytics.
+- **Built-in Reliability & Security:** Modular 4-file stdlib router (`router.py`, `router_prompts.py`, `router_protocol.py`, `router_gpu.py`) with a deadlock-free single-Condition GPU state machine (CPU tiers never block on or evict GPU), CPU **⚡ Flash (CPU)** GPU-busy fallback, streaming parallel tool-call loop guard, empty-after-thinking recovery, instant client-disconnect abort, `local_guard` SSRF/DNS-rebinding protection (`127.0.0.1` only), a CSV Token Ledger with `<1 ms` Open WebUI Analytics sync, and a 78-test offline stdlib `unittest` CI suite.
 
 ---
 
@@ -100,8 +100,8 @@ powershell -ExecutionPolicy Bypass -File %USERPROFILE%\.lmstudio\scripts\start-l
 
 | Tier | Model Key | Quantization | Placement | Context | Role |
 |---|---|---|---|---|---|
-| `background` | `lfm3-1.7b` | `Q8_0` | CPU (always loaded) | 16K | Titles, tags, Open WebUI housekeeping, 2-axis coding classifier |
-| `flash` / semantic | `qwen3.5-4b` | `UD-Q4_K_XL` | CPU (always loaded) | 32K | Semantic tool router (`50/50`), web classifier (`50/50`), CPU chat fallback, memory |
+| `background` | `lfm3-1.7b` | `Q8_0` | CPU (always loaded) | 16K | Isolated housekeeping (titles, tags, follow-ups; 0 VRAM, skips GPU locks) |
+| `flash` / router | `qwen3.5-4b` | `UD-Q4_K_XL` | CPU (always loaded) | 32K | Unified 5-way router (`206/206 = 100%`: tools, coding/OpenCode, tier, web, weather, query), GPU-busy chat fallback, memory |
 | `fast` | `gemma-4-12b-it-qat` | Unsloth `UD-Q4_K_XL` + `F32` `mmproj` | Full GPU (~53–55 tok/s) | 192K | Everyday chat (cold GPU / explicit `fast`), vision, image-gen tools, web-grounded answers, opt-in thinking |
 | `deep` / `pro` / `think` / `code` | `qwen4-35b-a3b` | Unsloth `UD-Q4_K_XL` + `mmproj-BF16` (`q8_0` KV) | Hybrid GPU/CPU MoE (~37 tok/s) | 262K | Unified flagship: complex reasoning, single-file apps, 3D simulations, Open Code & Claude Code (`8K` agent / `16K` chat think), power tools, no-swap Vision QA & warm-stay non-thinking chat |
 | `screen` | `northcua-nano` | `Q4_K_S` (9B VLM) | GPU (~73 tok/s) | 128K | Browser Use (`:8931`/`:8932`) & Desktop Use (`:8933`) |

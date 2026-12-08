@@ -31,7 +31,7 @@
       "tier": "flash",
       "placement": "CPU (always loaded)",
       "context": 32768,
-      "notes": "Dynamic semantic tool router (50/50), web-search classifier (50/50), GPU-busy chat fallback, memory extractor"
+      "notes": "Unified 5-way router (206/206 = 100%: tools, coding/OpenCode, general tier, web, weather, query), GPU-busy chat fallback, and memory extractor"
     },
     {
       "id": "lfm3-1.7b",
@@ -42,7 +42,7 @@
       "tier": "background",
       "placement": "CPU (always loaded)",
       "context": 16384,
-      "notes": "Housekeeping (titles, tags, follow-ups), 2-axis coding classifier & fallback labeller"
+      "notes": "Isolated background housekeeping (titles, tags, follow-ups; 0 VRAM, never blocks on GPU locks)"
     },
     {
       "id": "text-embedding-nomic-embed-text-v1.5",
