@@ -24,15 +24,21 @@ _SECRET_RE = re.compile(
     r"\bBearer\s+[A-Za-z0-9._-]{16,}|BEGIN\s+[A-Z ]*PRIVATE\s+KEY|"
     r"\bpassword\s*[:=]\s*\S+|\bapi[_ ]?key\s*[:=]\s*\S+)"
 )
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _PREF_CUE_RE = re.compile(
     r"\b(?:remember|keep in mind|note that|don['’]t forget|prefer(?:s|red|ence|ences)?|"
     r"i prefer|we prefer|always use|never use|hate|dislike|allergic|allergy|diet|"
-    r"vegetarian|vegan|live in|based in|work as|i work at|call me|my name is|"
-    r"my (?:wife|husband|partner|son|daughter|kid|kids|child|children|job|role|work|"
-    r"gpu|pc|setup|stack|budget|timezone|language|preferred)|"
-    r"je pr[eé]f[eè]re|retiens|souviens-toi|n['’]oublie pas|toujours utiliser|ne jamais|"
-    r"j['’]habite|je vis [aà]|je travaille comme|mon (?:fils|travail|m[eé]tier|pc|gpu)|"
-    r"ma (?:femme|fille)|mes enfants|appelle-moi|allergique)\b",
+    r"vegetarian|vegan|live in|based in|work as|i work (?:at|for|in)|call me|my name is|"
+    r"i(?:'|’)?m (?:a|an) (?!bit\b|little\b|lot\b)\w+|i am (?:a|an) (?!bit\b|little\b|lot\b)\w+|"
+    r"(?:i|we) have \d+ (?:kids?|children|sons?|daughters?|dogs?|cats?|pets?)|"
+    r"(?:my|our) (?:wife|husband|partner|son|daughter|kid|kids|child|children|baby|"
+    r"dog|cat|pet|family|job|role|work|gpu|pc|setup|stack|budget|timezone|language|"
+    r"preferred|home|house|city|country)|"
+    r"je pr[eé]f[eè]re|je m['’]appelle|j['’]ai \d+ enfants?|retiens|souviens-toi|"
+    r"n['’]oublie pas|toujours utiliser|ne jamais|j['’]habite|je vis [aà]|"
+    r"je travaille (?:comme|chez|[aà])|mon (?:fils|mari|compagnon|travail|m[eé]tier|pc|gpu|chien|chat)|"
+    r"ma (?:femme|compagne|fille|famille|maison|ville)|notre (?:fils|fille|chien|chat|famille)|"
+    r"(?:mes|nos) (?:enfants|chiens|chats)|appelle-moi|allergique)\b",
     re.I,
 )
 _GLOBAL_STYLE_RE = re.compile(
@@ -222,17 +228,13 @@ class Filter:
         if not user_id:
             return body
         latest = _last_user_text(body.get("messages") or [])
-        if (
-            len(latest) < 20
-            or len(latest) > 1200
-            or "```" in latest
-            or latest.startswith("### Task:")
-            or _SECRET_RE.search(latest)
-            or not _PREF_CUE_RE.search(latest)
-        ):
+        if latest.startswith("### Task:") or _SECRET_RE.search(latest):
+            return body
+        prose = _CODE_FENCE_RE.sub(" ", latest).strip()[:1200]
+        if len(prose) < 20 or not _PREF_CUE_RE.search(prose):
             return body
 
-        task = asyncio.create_task(self._extract_and_store(user_id, latest))
+        task = asyncio.create_task(self._extract_and_store(user_id, prose))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return body

@@ -85,13 +85,19 @@ def status():
         return 0, 0
 
 
-def free():
-    """Ask ComfyUI to drop its models from VRAM (they reload from RAM/disk on the next image)."""
+def free(wait_s=10.0, hold_mb=600):
+    """Ask ComfyUI to drop its models from VRAM and poll /system_stats until memory actually drains."""
     try:
         _post("/free", {"unload_models": True, "free_memory": True}, timeout=30)
-        return True
     except Exception:
         return False
+    deadline = time.time() + max(0.0, wait_s)
+    while time.time() < deadline:
+        jobs, held = status()
+        if jobs == 0 and held < hold_mb:
+            break
+        time.sleep(0.25)
+    return True
 
 
 def vram_free_mb():

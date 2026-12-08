@@ -118,7 +118,7 @@ const waitFrames = (page, n) => page.evaluate((count) => new Promise((resolve) =
     await page.goto(pathToFileURL(file).href, { waitUntil: 'load', timeout: 30000 });
 
     if (!hasSyntaxError()) {
-      // Adaptive post-load settle (150 ms polling, 6000 ms max cap, 400 ms minimum floor)
+      // Adaptive post-load settle: fast-exit on errors (>= 400 ms), wait >= 1500 ms before declaring clean
       const loadStart = Date.now();
       let st = await inspectPage();
       while (true) {
@@ -127,25 +127,30 @@ const waitFrames = (page, n) => page.evaluate((count) => new Promise((resolve) =
         const inflight = activeReqs.size;
         st = await inspectPage();
         const isCanvasOr3d = st.hasCanvas || st.looks3d;
+        const maxCap = isCanvasOr3d ? 6000 : 3000;
+        if (out.errors.length > 0 && elapsed >= 400 && inflight === 0) {
+          await waitFrames(page, 2);
+          break;
+        }
         if (!isCanvasOr3d) {
-          if (elapsed >= 400 && inflight === 0) {
+          if (elapsed >= 1500 && inflight === 0) {
             await waitFrames(page, 2);
             break;
           }
         } else {
           const hasStartVisible = await isStartVisible();
           if (
-            elapsed >= 700 &&
+            elapsed >= 1500 &&
             inflight === 0 &&
             (st.hasCanvas || elapsed >= 2500) &&
-            (!st.covered || hasStartVisible || out.errors.length > 0)
+            (!st.covered || hasStartVisible)
           ) {
             await waitFrames(page, 3);
             break;
           }
         }
-        if (elapsed >= 6000) break;
-        await page.waitForTimeout(Math.min(150, Math.max(10, 6000 - elapsed)));
+        if (elapsed >= maxCap) break;
+        await page.waitForTimeout(Math.min(150, Math.max(10, maxCap - elapsed)));
       }
 
       // an obvious start control (welcome screens): click it like a user would
@@ -153,28 +158,30 @@ const waitFrames = (page, n) => page.evaluate((count) => new Promise((resolve) =
         out.clicked = (await start.innerText()).trim().replace(/\s+/g, ' ').slice(0, 60);
         await start.click({ timeout: 5000 }).catch(() => add(`the "${out.clicked}" button cannot be clicked: something is covering it`));
 
-        // Adaptive post-click settle (150 ms polling, 5000 ms max cap, 400/600 ms floor)
+        // Adaptive post-click settle: fast-exit on errors (>= 600 ms), wait >= 1500 ms before declaring clean
         const clickStart = Date.now();
         while (true) {
+          if (hasSyntaxError()) break;
           const elapsed = Date.now() - clickStart;
           const inflight = activeReqs.size;
           st = await inspectPage();
           const isCanvasOr3d = st.hasCanvas || st.looks3d;
+          const maxCap = isCanvasOr3d ? 5000 : 3000;
+          if (out.errors.length > 0 && elapsed >= 600 && inflight === 0) {
+            await waitFrames(page, 2);
+            break;
+          }
           if (!isCanvasOr3d) {
-            if (elapsed >= 400 && inflight === 0) {
+            if (elapsed >= 1500 && inflight === 0) {
               await waitFrames(page, 2);
               break;
             }
-          } else {
-            const earlyError = out.errors.length > 0 && elapsed >= 1000;
-            const ready = (st.hasCanvas || elapsed >= 2000) && !st.covered;
-            if (elapsed >= 600 && inflight === 0 && (ready || earlyError)) {
-              await waitFrames(page, 3);
-              break;
-            }
+          } else if (elapsed >= 1500 && inflight === 0 && (st.hasCanvas || elapsed >= 2000) && !st.covered) {
+            await waitFrames(page, 3);
+            break;
           }
-          if (elapsed >= 5000) break;
-          await page.waitForTimeout(Math.min(150, Math.max(10, 5000 - elapsed)));
+          if (elapsed >= maxCap) break;
+          await page.waitForTimeout(Math.min(150, Math.max(10, maxCap - elapsed)));
         }
       }
     }

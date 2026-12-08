@@ -64,6 +64,7 @@ from router_prompts import *   # noqa: E402, F403  pure constants, tier specs, r
 from router_protocol import *  # noqa: E402, F403  pure stateless message/token/tool/translation/planning helpers
 from router_gpu import (  # noqa: E402
     COMFY_HOLD_MB,
+    GpuBusyTimeout,
     IMAGE_WAIT_S,
     KEEPER_EVERY_S,
     SIDECAR_PROBE_TTL_S,
@@ -575,16 +576,26 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
         prev = _extract_prior_questions(messages, idx, _ATTACHED_FILES_RE.sub("", text).strip()[:CLASSIFY_MAX_CHARS])
         t = time.time()
         try:
+            err_reason = None
             if u is None:
-                u = classify_unified(body, include_tools=(door == "openai"))
-            if u["source"].startswith("unavailable:"):
-                raise RuntimeError(u["source"])
-            d = {
-                "web": bool(u["web"]),
-                "weather": bool(u["weather"]),
-                "place": str(u["place"] or ""),
-                "query": str(u["query"] or ""),
-            }
+                try:
+                    u = classify_unified(body, include_tools=(door == "openai"))
+                except Exception as exc:
+                    err_reason = exc.__class__.__name__
+                    u = None
+            if u is not None and u["source"].startswith("unavailable:"):
+                err_reason = u["source"].split(":", 1)[1].strip() or "unavailable"
+                u = None
+            d = (
+                {
+                    "web": bool(u["web"]),
+                    "weather": bool(u["weather"]),
+                    "place": str(u["place"] or ""),
+                    "query": str(u["query"] or ""),
+                }
+                if u is not None
+                else {"web": False, "weather": False, "place": "", "query": ""}
+            )
             stripped = text.strip()
             if not d["web"] and (
                 force
@@ -596,11 +607,17 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
                 place = d.get("place") or (web_search.PLACE_AFTER_IN.search(text) or [None, None])[1]
                 if place or "weather" in text.lower() or "forecast" in text.lower():
                     d["weather"], d["place"] = True, place or ""
+            if err_reason and not d["web"]:
+                return {"web": f"decision failed: {err_reason}"}
             if d["web"] and not d["weather"]:
                 if d["query"]:
                     d["query"] = _clean_query_noise(d["query"])
                 if not d["query"]:
-                    q_writer = FLASH_MODEL if (not models or is_loaded(models, FLASH_MODEL)) else None
+                    q_writer = (
+                        FLASH_MODEL
+                        if (not err_reason and (not models or is_loaded(models, FLASH_MODEL)))
+                        else None
+                    )
                     if q_writer:
                         if on_status:
                             on_status(rich_ui.status_event("🔍 Preparing search query…", done=False))
@@ -790,7 +807,12 @@ def _resolve_auto_route(body, door="openai", *, preflight=False):
         if u is None:
             u = classify_unified(body, include_tools=(door == "openai"))
         if u["source"].startswith("unavailable:"):
-            tier, reason = "think", f"Unified router unavailable ({u['source'].split(':', 1)[1]})"
+            why = u["source"].split(":", 1)[1]
+            looks_code = bool(BUILD_REQUEST.search(snippet) or SOFTWARE_WORDS.search(snippet) or CODE_FENCE.search(text))
+            if door == "openai" and gpu_busy_with(MODELS["think"]) and not looks_code:
+                tier, reason = "fast", f"Unified router unavailable ({why}); GPU busy -> everyday fallback"
+            else:
+                tier, reason = "think", f"Unified router unavailable ({why})"
         elif door == "anthropic":
             route = u["route"]
             reason = f"Unified router said '{route}' in {u['ms']} ms ({u['source']})"
@@ -937,8 +959,16 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(err, dict):
                 err = {"message": str(err)}
             self.close_connection = True
-            self._chunk(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode("utf-8") + b"\n\n")
-            self._end_sse(send_done=True)
+            if getattr(self, "_sse_door", "openai") == "anthropic":
+                self._chunk(
+                    b"event: error\ndata: "
+                    + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode("utf-8")
+                    + b"\n\n"
+                )
+                self._end_sse(send_done=False)
+            else:
+                self._chunk(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                self._end_sse(send_done=True)
             return
         data = json.dumps(obj, indent=2).encode()
         self.send_response(status)
@@ -1125,6 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._sse_started = False
+        self._sse_door = "openai"
         if self._refused():
             return
         path = self.path.split("?")[0]
@@ -1175,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._forward_voice_chat(body, voice_reason)
         try:
             return self._route(path, door, body)
-        except TimeoutError as e:
+        except GpuBusyTimeout as e:
             return self._error(503, door, str(e))
 
     # -- routing & dispatch
@@ -1507,7 +1538,7 @@ class Handler(BaseHTTPRequestHandler):
                                 entry[k] = info[k]
                 except Exception as e:
                     status, entry["error"] = 500, f"{e.__class__.__name__}: {e}"[:400]
-        except TimeoutError as e:
+        except GpuBusyTimeout as e:
             status, entry["error"] = 503, str(e)[:400]
         self._record_sidecar(entry, started, status, images=len(data))
         if status != 200:
@@ -1557,7 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     self._record_sidecar(entry, started, 500, error=str(e)[:200])
                     return self._error(500, "openai", f"Voice TTS failed: {e}")
-        except TimeoutError as e:
+        except GpuBusyTimeout as e:
             self._record_sidecar(entry, started, 503, error=str(e)[:200])
             return self._error(503, "openai", str(e))
         self._record_sidecar(entry, started, st, bytes=len(raw))
@@ -1637,7 +1668,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._end_sse(send_done=True)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection, status = True, "200 (client disconnected)"
-        except TimeoutError as e:
+        except GpuBusyTimeout as e:
             self.close_connection, status, entry["error"] = True, 503, str(e)[:200]
             _send_voice_err(503, e)
         except Exception as e:
@@ -1817,8 +1848,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("X-Router-Tier", str(entry.get("tier")))
                 self.send_header("X-Router-Model", model)
                 self.end_headers()
-                if body.get("stream") and door_err != "anthropic":
+                if body.get("stream"):
                     self._sse_started = True
+                    self._sse_door = door_err
 
             is_oai_stream = bool(body.get("stream")) and door_err != "anthropic"
             is_anth_stream = bool(body.get("stream")) and door_err == "anthropic"

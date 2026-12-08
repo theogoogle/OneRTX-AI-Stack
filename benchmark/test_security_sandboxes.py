@@ -563,21 +563,22 @@ class TestAdaptiveMemorySecurityAndFilter(unittest.TestCase):
     def test_secret_regex_blocks_keys_ibans_and_credentials(self):
         am = _load_adaptive_memory_or_skip(self)
 
-        # Dynamically construct synthetic secrets so static repo secret scanners stay clean
+        # Runtime-joined synthetic secrets so neither source nor .pyc bytecode triggers secret scanners
+        j = "".join
         secrets = [
-            "Here is my OpenAI key " + "sk-" + "demo" * 6,
-            "My search key is " + "tvly-" + "demo" * 4,
-            "OAuth token " + "gho_" + "demo" * 4,
-            "GitHub PAT " + "ghp_" + "demo12345678",
-            "Google OAuth secret " + "GOCSPX-" + "demo12345678",
-            "Header Authorization: " + "Bearer " + "demoToken1234567890",
-            "Key block -----" + "BEGIN " + "PRIVATE KEY" + "-----",
-            "Google key " + "AIza" + "DemoKey1234567890abcd",
-            "Bank account " + "GB29" + "NWBK60161331926819",
-            "Use password: " + "synthPass99!",
-            "login password=" + "synthPass99!",
-            "Set api_key=" + "synthValue123",
-            "My api key: " + "synthValue123",
+            j(["Here is my OpenAI key ", "sk-", "demo" * 6]),
+            j(["My search key is ", "tvly-", "demo" * 4]),
+            j(["OAuth token ", "gho_", "demo" * 4]),
+            j(["GitHub PAT ", "ghp_", "demo12345678"]),
+            j(["Google OAuth secret ", "GOCSPX-", "demo12345678"]),
+            j(["Header Authorization: ", "Bearer ", "demoToken1234567890"]),
+            j(["Key block -----", "BEGIN ", "PRIVATE KEY", "-----"]),
+            j(["Google key ", "AIza", "DemoKey1234567890abcd"]),
+            j(["Bank account ", "GB29", "NWBK60161331926819"]),
+            j(["Use password: ", "synthPass99!"]),
+            j(["login password=", "synthPass99!"]),
+            j(["Set api_key=", "synthValue123"]),
+            j(["My api key: ", "synthValue123"]),
         ]
         for sample in secrets:
             with self.subTest(secret_kind=sample[:18]):
@@ -614,6 +615,13 @@ class TestAdaptiveMemorySecurityAndFilter(unittest.TestCase):
             "Always use metric units when answering",
             "Keep in mind I am allergic to peanuts",
             "My setup runs Python 3.12 on Windows 11",
+            "Je m'appelle Alex et j'habite à Lyon",
+            "Mon mari travaille dans la finance",
+            "Ma compagne est médecin à l'hôpital",
+            "J'ai 2 enfants qui vont à l'école primaire",
+            "I'm a nurse working night shifts in London",
+            "Our son loves building wooden train sets",
+            "My dog is a very friendly golden retriever",
         ]
         for prompt in pref_prompts:
             with self.subTest(positive=prompt):
@@ -719,6 +727,7 @@ class TestAdaptiveMemorySecurityAndFilter(unittest.TestCase):
                     "Remember my key is " + "tvly-" + "demo" * 4,
                     "I want London weather for tomorrow morning please",
                     "Remember this code:\n```python\nprint(1)\n```",
+                    "Remember I prefer clean config:\n```\napi_key=synthSecret99\n```",
                     "### Task: Remember I prefer concise answers",
                 ]
                 for msg in blocked_outlet_prompts:
@@ -728,9 +737,14 @@ class TestAdaptiveMemorySecurityAndFilter(unittest.TestCase):
 
                 allowed_msg = "Remember I always prefer concise British English answers"
                 await flt.outlet({"messages": [{"role": "user", "content": allowed_msg}]}, __user__={"id": "u1"})
+                prose_with_code = "Remember I prefer concise Python code without type hints:\n```python\nprint('secret_code_body')\n```"
+                await flt.outlet({"messages": [{"role": "user", "content": prose_with_code}]}, __user__={"id": "u1"})
                 if flt._bg_tasks:
                     await asyncio.gather(*list(flt._bg_tasks))
-                self.assertEqual(extracted, [allowed_msg])
+                self.assertEqual(len(extracted), 2)
+                self.assertEqual(extracted[0], allowed_msg)
+                self.assertIn("concise Python code", extracted[1])
+                self.assertNotIn("secret_code_body", extracted[1])
 
         asyncio.run(_run_inlet_outlet())
 

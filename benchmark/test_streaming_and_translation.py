@@ -14,7 +14,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 _BENCH_DIR = str(Path(__file__).resolve().parent)
 if _BENCH_DIR not in sys.path:
@@ -689,6 +689,65 @@ class TestTokenLedgerEphemeral(unittest.TestCase):
         self.assertEqual(token_ledger.client_name("opencode/1.0"), "OpenCode")
         self.assertEqual(token_ledger.client_name("Python/3.12 aiohttp/3.12"), "Open WebUI")
         self.assertEqual(token_ledger.client_name(""), "unknown")
+
+    def test_6_anthropic_sse_error_frame_and_real_disconnect_watcher(self):
+        # 1. Mid-stream error on Anthropic SSE emits `event: error` (never raw HTTP/1.1 status line)
+        import socket as _sock
+
+        h = router.Handler.__new__(router.Handler)
+        h.wfile = io.BytesIO()
+        h._sse_started = True
+        h._sse_door = "anthropic"
+        h.close_connection = False
+        h.send_response = MagicMock()
+        h._error(502, "anthropic", "upstream dropped")
+        raw = h.wfile.getvalue().decode("utf-8")
+        h.send_response.assert_not_called()
+        self.assertIn("event: error\n", raw)
+        self.assertIn('"type": "error"', raw)
+        self.assertIn("upstream dropped", raw)
+        self.assertNotIn("data: [DONE]", raw)
+        self.assertTrue(raw.endswith("0\r\n\r\n"))
+
+        # 2. Real _watch_client disconnect watcher aborts an in-flight upstream wait via loopback sockets
+        srv_sock = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+        cli = _sock.create_connection(("127.0.0.1", port))
+        peer, _ = srv_sock.accept()
+        srv_sock.close()
+
+        closed_evt = threading.Event()
+        fake_conn = MagicMock()
+
+        def _slow_getresp():
+            closed_evt.wait(timeout=3.0)
+            raise OSError("upstream closed by watcher")
+
+        fake_conn.getresponse.side_effect = _slow_getresp
+        h2 = router.Handler.__new__(router.Handler)
+        h2.connection = peer
+        h2.wfile = io.BytesIO()
+        h2._sse_started = False
+        h2._sse_door = "openai"
+        try:
+            def _close_cli():
+                time.sleep(0.1)
+                cli.close()
+
+            threading.Thread(target=_close_cli, daemon=True).start()
+            with patch.object(router.http.client, "HTTPConnection", return_value=fake_conn), \
+                 patch.object(router.northcua_harness, "_close_http_conn", side_effect=lambda _c: closed_evt.set()):
+                with self.assertRaises(ConnectionAbortedError):
+                    h2._open_upstream("/v1/chat/completions", b"{}", {}, "m", "openai", {})
+            self.assertTrue(closed_evt.is_set())
+        finally:
+            for s in (cli, peer):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

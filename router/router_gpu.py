@@ -28,6 +28,10 @@ SIDECAR_PROBE_TTL_S = 8.0
 KEEPER_EVERY_S = 60
 NO_WINDOW = 0x08000000
 
+
+class GpuBusyTimeout(TimeoutError):
+    """Raised exclusively when waiting for a GPU slot times out (distinct from socket.timeout)."""
+
 # One GPU, three users: LM Studio (chat), ComfyUI (images), and Voice TTS (podcast).
 # Single Condition `_gpu` + `_gpu_state["transitioning"]` guarantees deadlock-free exclusive handoffs
 # and re-entrant same-model concurrency.
@@ -258,7 +262,7 @@ def gpu_llm_slot(model, timeout=SWAP_WAIT_S):
             timeout=timeout,
         )
         if not ok:
-            raise TimeoutError("GPU busy timeout")
+            raise GpuBusyTimeout("GPU busy timeout")
         need_handoff = _gpu_state["llm_inflight"] == 0
         if need_handoff:
             _gpu_state["transitioning"] = True
@@ -322,7 +326,7 @@ def _exclusive_sidecar_slot(busy_key, dirty_key, probe_key, timeout_msg, prepare
             timeout=timeout,
         )
         if not ok:
-            raise TimeoutError(timeout_msg)
+            raise GpuBusyTimeout(timeout_msg)
         _gpu_state["transitioning"] = True
         _gpu_state[busy_key] = True
         other_dirty = _gpu_state["voice_dirty" if busy_key == "image_busy" else "comfy_dirty"]

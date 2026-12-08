@@ -735,5 +735,97 @@ class TestEnsureCpuModelsFastPath(unittest.TestCase):
         self.assertEqual(len(unloads), 1)
 
 
+class TestWave61HardeningContracts(unittest.TestCase):
+    def _reset_gpu(self):
+        clear_router_caches(router)
+        with router._gpu:
+            router._gpu_state.update(llm_inflight=0, image_busy=False, comfy_dirty=False, voice_busy=False, voice_dirty=False, transitioning=False)
+            router._model_inflight.clear()
+            router._cpu_inflight = 0
+            router._cpu_model_inflight.clear()
+
+    def setUp(self):
+        self._reset_gpu()
+
+    def tearDown(self):
+        self._reset_gpu()
+
+    def test_postprocess_unified_route_matrix(self):
+        import router_protocol
+
+        wq = MagicMock(return_value="cleaned query")
+        avail = ("search_emails", "read_email_thread", "generate_slides", "inspect_slides")
+        cases = [
+            # (raw_out, txt, avail, expect_route, expect_tools, expect_web)
+            ({"tools": ["search_emails"], "route": "fast", "web": True, "weather": False, "place": "", "query": "x"},
+             "Check my unread emails", avail, "deep", ("read_email_thread", "search_emails"), False),
+            ({"tools": ["generate_slides"], "route": "deep", "web": False, "weather": False, "place": "", "query": ""},
+             "Write python-pptx code to draw a chart", avail, "code_chat", (), False),
+            ({"tools": [], "route": "code_quick", "web": False, "weather": False, "place": "", "query": ""},
+             "Prove that sqrt(2) is irrational", (), "deep", (), False),
+            ({"tools": [], "route": "code_opencode", "web": False, "weather": False, "place": "", "query": ""},
+             "Build a single-file HTML5 canvas Tetris app", (), "code_chat", (), False),
+            ({"tools": [], "route": "code_chat", "web": False, "weather": False, "place": "", "query": ""},
+             "Create a multi-file Python CLI package with pytest tests", (), "code_opencode", (), False),
+            ({"tools": [], "route": "code_chat", "web": False, "weather": False, "place": "", "query": ""},
+             "How do I reverse a Python list in place?", (), "code_quick", (), False),
+            ({"tools": [], "route": "fast", "web": False, "weather": False, "place": "", "query": ""},
+             "Who is the current prime minister of France?", (), "fast", (), True),
+            ({"tools": [], "route": "fast", "web": False, "weather": True, "place": "London", "query": ""},
+             "Weather in London tomorrow", (), "fast", (), True),
+        ]
+        for raw, txt, av, exp_route, exp_tools, exp_web in cases:
+            with self.subTest(txt=txt):
+                res = router_protocol.postprocess_unified_route(
+                    raw, txt, txt, [{"role": "user", "content": txt}], av, list(av), "", 12, wq,
+                )
+                self.assertEqual((res["route"], res["tools"], res["web"]), (exp_route, exp_tools, exp_web))
+
+    def test_classifier_failure_paths_gpu_busy_timeout_and_comfy_free(self):
+        unavail = {"tools": (), "route": "fast", "tier": "fast", "shape": "chat", "domain": "",
+                   "web": False, "weather": False, "place": "", "query": "", "ms": 0, "source": "unavailable:timeout"}
+        body_day = {"model": "auto", "messages": [{"role": "user", "content": "What is the capital of Portugal?"}]}
+        body_code = {"model": "auto", "messages": [{"role": "user", "content": "Write a Python script to parse JSON"}]}
+
+        # 1. Classifier timeout when GPU busy -> everyday falls back to 'fast' (CPU Flash); coding/idle stay 'think'
+        with patch.object(router, "classify_unified", return_value=unavail), \
+             patch.object(router, "gpu_busy_with", return_value="qwen-image-2.1"):
+            self.assertEqual(router.decide(body_day, "openai")[0], "fast")
+            self.assertEqual(router.decide(body_code, "openai")[0], "think")
+        with patch.object(router, "classify_unified", return_value=unavail), \
+             patch.object(router, "gpu_busy_with", return_value=None):
+            self.assertEqual(router.decide(body_day, "openai")[0], "think")
+
+        # 2. Classifier failure in add_live_info STILL runs recency / force web backstop
+        recency_body = {"model": "auto", "messages": [{"role": "user", "content": "What are the latest news headlines today?"}]}
+        plain_body = {"model": "auto", "messages": [{"role": "user", "content": "Explain photosynthesis briefly"}]}
+        with patch.object(router, "classify_unified", return_value=unavail), \
+             patch.object(router.web_search, "has_key", return_value=True), \
+             patch.object(router.web_search, "lookup", return_value=("WEB_BLOCK", {"web": "yes"})) as m_lookup:
+            info_rec = router.add_live_info(recency_body, "openai", "fast", "r", router.MODELS["fast"])
+            self.assertTrue(m_lookup.called)
+            self.assertIn("backstop", info_rec.get("web", ""))
+            m_lookup.reset_mock()
+            info_plain = router.add_live_info(plain_body, "openai", "fast", "r", router.MODELS["fast"])
+            self.assertFalse(m_lookup.called)
+            self.assertIn("decision failed", info_plain.get("web", ""))
+
+        # 3. Dedicated GpuBusyTimeout vs socket.timeout
+        with router._gpu:
+            router._gpu_state["image_busy"] = True
+        with self.assertRaises(router.GpuBusyTimeout):
+            with router.gpu_llm_slot("m-a", timeout=0.05):
+                pass
+        self.assertFalse(isinstance(TimeoutError("socket timed out"), router.GpuBusyTimeout))
+
+        # 4. comfy_images.free() polls /system_stats until held VRAM drops below hold_mb
+        seq = iter([(0, 4200), (0, 2100), (0, 120)])
+        with patch.object(router.comfy_images, "_post", return_value=b""), \
+             patch.object(router.comfy_images, "status", side_effect=lambda: next(seq)), \
+             patch.object(router.comfy_images.time, "sleep") as m_sleep:
+            self.assertTrue(router.comfy_images.free(wait_s=5.0, hold_mb=600))
+            self.assertEqual(m_sleep.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
