@@ -470,17 +470,21 @@ class TestAliasesContextGemmaAndBriefs(unittest.TestCase):
         self.assertLess(router.estimate_tokens(b64_img), 5000)
         self.assertEqual(router.fit_context(b64_img, "fast", "image")[0], "fast")
 
-        # Coding-agent overflow to deep on both OpenAI and Anthropic doors (dynamic threshold)
-        overflow_text = "x" * ((router.AGENT_PRO_OVERFLOW_TOKENS + 5000) * 4)
+        # 262K Qwen 4 contract: no obsolete 38K coding-agent overflow; local-think & local-code stay on their tier
+        self.assertFalse(hasattr(router, "AGENT_PRO_OVERFLOW_TOKENS"))
+        self.assertEqual(router.CONTEXT_WINDOW["code"], 262144)
+        self.assertEqual(router.CONTEXT_WINDOW["think"], 262144)
+        self.assertEqual(router.CONTEXT_WINDOW["deep"], 262144)
+        large_agent_text = "x" * (50000 * 4)
         self.assertEqual(
             router.decide({"model": "local-think", "tools": AGENT_TOOLS,
-                           "messages": [{"role": "user", "content": overflow_text}]}, "openai")[0],
-            "deep",
+                           "messages": [{"role": "user", "content": large_agent_text}]}, "openai")[0],
+            "think",
         )
         self.assertEqual(
-            router.decide({"model": "local-auto", "tools": [{"name": "Edit", "input_schema": {"type": "object"}}],
-                           "messages": [{"role": "user", "content": overflow_text}]}, "anthropic")[0],
-            "deep",
+            router.decide({"model": "local-code", "tools": [{"name": "Edit", "input_schema": {"type": "object"}}],
+                           "messages": [{"role": "user", "content": large_agent_text}]}, "anthropic")[0],
+            "code",
         )
 
     def test_gemma_opt_in_thinking_and_structured_response_format(self):

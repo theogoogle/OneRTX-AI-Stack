@@ -10,13 +10,18 @@ GPU sharing with LM Studio (12 GB card):
     and stays). The router waits for chat answers in flight to finish first.
   - after an image: ComfyUI keeps its model until the next chat request, which first calls free() so LM Studio can load.
 """
+import base64
+import email.parser
+import email.policy
 import json
 import mimetypes
 import random
+import re
 import shutil
 import struct
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -152,23 +157,68 @@ def size_for(size=None, aspect=None, megapixels=None):
     return max(256, round(w / 32) * 32), max(256, round(h / 32) * 32)
 
 
-def build_workflow(prompt, width, height, seed, steps, cfg, sampler, scheduler, negative, enhance, unet,
-                   text_encoder, vae, prompt_enhancer, prefix="router/qwen_image"):
-    wf = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+def _base_workflow(unet, text_encoder, vae, seed, steps, cfg, sampler, scheduler, latent_ref, prefix):
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet or DEFAULTS["unet"], "weight_dtype": "default"}},
         "2": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
-        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": text_encoder, "type": "qwen_image", "device": "default"}},
-        "4": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
-        "5": {"class_type": "TextEncodeQwenImage21",
-              "inputs": {"clip": ["3", 0], "prompt": prompt, "negative_prompt": negative, "resolution": 1024}},
-        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
-        "7": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "seed": seed, "steps": steps, "cfg": cfg,
-                                                   "sampler_name": sampler, "scheduler": scheduler,
-                                                   "positive": ["5", 0], "negative": ["5", 1],
-                                                   "latent_image": ["6", 0], "denoise": 1.0}},
+        "3": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": text_encoder or DEFAULTS["text_encoder"], "type": "qwen_image", "device": "default"}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": vae or DEFAULTS["vae"]}},
+        "7": {"class_type": "KSampler", "inputs": {
+            "model": ["2", 0],
+            "seed": int(seed),
+            "steps": int(steps if steps is not None else DEFAULTS["steps"]),
+            "cfg": float(cfg if cfg is not None else DEFAULTS["cfg"]),
+            "sampler_name": sampler or DEFAULTS["sampler"],
+            "scheduler": scheduler or DEFAULTS["scheduler"],
+            "positive": ["5", 0],
+            "negative": ["5", 1],
+            "latent_image": latent_ref,
+            "denoise": 1.0,
+        }},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["4", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
     }
+
+
+def _run_workflow(wf, timeout=1800, label="image"):
+    """Submit a ComfyUI workflow, poll /history until output images arrive, and download the first PNG."""
+    t = time.time()
+    pid = _post("/prompt", {"prompt": wf, "client_id": str(uuid.uuid4())})["prompt_id"]
+    while True:
+        hist = json.loads(_get(f"/history/{pid}"))
+        if pid in hist:
+            entry = hist[pid]
+            st = entry.get("status") or {}
+            if st.get("status_str") == "error":
+                msgs = [
+                    m for m in (st.get("messages") or [])
+                    if isinstance(m, (list, tuple)) and m and m[0] == "execution_error"
+                ]
+                raise RuntimeError(f"ComfyUI {label} error: {json.dumps(msgs)[:600]}")
+            imgs = [i for out in (entry.get("outputs") or {}).values() for i in (out.get("images") or [])]
+            if imgs:
+                im = imgs[0]
+                q = (
+                    f"/view?filename={urllib.parse.quote(str(im['filename']), safe='')}"
+                    f"&subfolder={urllib.parse.quote(str(im.get('subfolder') or ''))}"
+                    f"&type={urllib.parse.quote(str(im.get('type') or 'output'), safe='')}"
+                )
+                png = _get(q, timeout=60)
+                return png, im, entry, round(time.time() - t, 1)
+            if st.get("completed"):
+                raise RuntimeError("ComfyUI finished with no output images")
+        if time.time() - t > timeout:
+            raise TimeoutError(f"{label} not finished after {timeout}s")
+        time.sleep(1.0)
+
+
+def build_workflow(prompt, width, height, seed, steps, cfg, sampler, scheduler, negative, enhance, unet,
+                   text_encoder, vae, prompt_enhancer, prefix="router/qwen_image"):
+    wf = _base_workflow(unet, text_encoder, vae, seed, steps, cfg, sampler, scheduler, ["6", 0], prefix)
+    wf["5"] = {"class_type": "TextEncodeQwenImage21",
+               "inputs": {"clip": ["3", 0], "prompt": prompt, "negative_prompt": negative, "resolution": 1024}}
+    wf["6"] = {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}}
     if enhance:   # the official prompt enhancer (Qwen3.5 9B), same settings as the template
         wf["10"] = {"class_type": "CLIPLoader", "inputs": {"clip_name": prompt_enhancer, "type": "stable_diffusion",
                                                            "device": "default"}}
@@ -193,31 +243,14 @@ def generate(prompt, size=None, aspect=None, megapixels=None, seed=None, steps=N
     wf = build_workflow(prompt, w, h, seed, p["steps"], p["cfg"], p["sampler"], p["scheduler"], p["negative"],
                         p["enhance"], p["unet"], p["text_encoder"], p["vae"], p["prompt_enhancer"],
                         prefix or "router/qwen_image")
-    t = time.time()
-    pid = _post("/prompt", {"prompt": wf, "client_id": str(uuid.uuid4())})["prompt_id"]
-    while True:
-        hist = json.loads(_get(f"/history/{pid}"))
-        if pid in hist:
-            entry = hist[pid]
-            status = entry.get("status", {})
-            if status.get("status_str") == "error":
-                msgs = [m for m in status.get("messages", []) if m[0] == "execution_error"]
-                raise RuntimeError(f"ComfyUI error: {json.dumps(msgs)[:600]}")
-            imgs = [i for out in entry.get("outputs", {}).values() for i in out.get("images", [])]
-            if imgs:
-                im = imgs[0]
-                q = f"/view?filename={urllib.request.quote(im['filename'])}&subfolder={urllib.request.quote(im['subfolder'])}&type={im['type']}"
-                png = _get(q, timeout=60)
-                enhanced = None
-                for out in entry.get("outputs", {}).values():
-                    if "text" in out:
-                        enhanced = out["text"]
-                return png, {"seconds": round(time.time() - t, 1), "width": w, "height": h, "seed": seed,
-                             "steps": p["steps"], "cfg": p["cfg"], "unet": p["unet"], "enhance": p["enhance"],
-                             "file": im["filename"], "enhanced_prompt": enhanced}
-        if time.time() - t > timeout:
-            raise TimeoutError(f"image not finished after {timeout}s")
-        time.sleep(1.0)
+    png, im, entry, seconds = _run_workflow(wf, timeout, "image")
+    enhanced = None
+    for out in (entry.get("outputs") or {}).values():
+        if "text" in out:
+            enhanced = out["text"]
+    return png, {"seconds": seconds, "width": w, "height": h, "seed": seed,
+                 "steps": p["steps"], "cfg": p["cfg"], "unet": p["unet"], "enhance": p["enhance"],
+                 "file": im["filename"], "enhanced_prompt": enhanced}
 
 
 def _ext_for_image(filename: str, mime_type: str) -> str:
@@ -266,13 +299,9 @@ def build_edit_workflow(prompt, image_names, size=None, seed=0, steps=None, cfg=
                         negative="", resolution=1024, unet=None, text_encoder=None, vae=None,
                         prefix="router/qwen_image_edit"):
     """Build ComfyUI Qwen-Image-2.1 Image Edit API graph using TextEncodeQwenImage21 + LoadImage."""
-    wf = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet or DEFAULTS["unet"], "weight_dtype": "default"}},
-        "2": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
-        "3": {"class_type": "CLIPLoader",
-              "inputs": {"clip_name": text_encoder or DEFAULTS["text_encoder"], "type": "qwen_image", "device": "default"}},
-        "4": {"class_type": "VAELoader", "inputs": {"vae_name": vae or DEFAULTS["vae"]}},
-    }
+    explicit_size = bool(size and str(size).lower() != "auto")
+    latent_ref = ["6", 0] if explicit_size else ["5", 2]
+    wf = _base_workflow(unet, text_encoder, vae, seed, steps, cfg, sampler, scheduler, latent_ref, prefix)
     encode_inputs = {
         "clip": ["3", 0],
         "vae": ["4", 0],
@@ -285,31 +314,9 @@ def build_edit_workflow(prompt, image_names, size=None, seed=0, steps=None, cfg=
         wf[nid] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
         encode_inputs[f"images.image_{idx}"] = [nid, 0]
     wf["5"] = {"class_type": "TextEncodeQwenImage21", "inputs": encode_inputs}
-
-    if size and str(size).lower() != "auto":
+    if explicit_size:
         w, h = size_for(size=size)
         wf["6"] = {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
-        latent_ref = ["6", 0]
-    else:
-        latent_ref = ["5", 2]
-
-    wf["7"] = {
-        "class_type": "KSampler",
-        "inputs": {
-            "model": ["2", 0],
-            "seed": int(seed),
-            "steps": int(steps if steps is not None else DEFAULTS["steps"]),
-            "cfg": float(cfg if cfg is not None else DEFAULTS["cfg"]),
-            "sampler_name": sampler or DEFAULTS["sampler"],
-            "scheduler": scheduler or DEFAULTS["scheduler"],
-            "positive": ["5", 0],
-            "negative": ["5", 1],
-            "latent_image": latent_ref,
-            "denoise": 1.0,
-        },
-    }
-    wf["8"] = {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["4", 0]}}
-    wf["9"] = {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}}
     return wf
 
 
@@ -318,14 +325,13 @@ def edit(prompt, images, size=None, seed=None, steps=None, cfg=None, sampler=Non
     """Run one native Qwen-Image-2.1 edit from 1..10 source images. Returns (png_bytes, info dict)."""
     if not images:
         raise ValueError("at least one source image is required")
-    p = {**DEFAULTS}
-    if steps is not None: p["steps"] = int(steps)
-    if cfg is not None: p["cfg"] = float(cfg)
-    if sampler is not None: p["sampler"] = sampler
-    if scheduler is not None: p["scheduler"] = scheduler
-    if negative is not None: p["negative"] = negative
-    if unet is not None: p["unet"] = unet
-    if text_encoder is not None: p["text_encoder"] = text_encoder
+    o = {k: v for k, v in dict(
+        steps=int(steps) if steps is not None else None,
+        cfg=float(cfg) if cfg is not None else None,
+        sampler=sampler, scheduler=scheduler, negative=negative,
+        unet=unet, text_encoder=text_encoder,
+    ).items() if v is not None}
+    p = {**DEFAULTS, **o}
     seed = random.randint(0, 2**48) if seed is None else int(seed)
 
     uploaded = []
@@ -341,34 +347,312 @@ def edit(prompt, images, size=None, seed=None, steps=None, cfg=None, sampler=Non
         scheduler=p["scheduler"], negative=p["negative"], resolution=int(resolution),
         unet=p["unet"], text_encoder=p["text_encoder"], vae=p["vae"], prefix=prefix or "router/qwen_image_edit",
     )
-    t = time.time()
-    pid = _post("/prompt", {"prompt": wf, "client_id": str(uuid.uuid4())})["prompt_id"]
-    while True:
-        hist = json.loads(_get(f"/history/{pid}"))
-        if pid in hist:
-            entry = hist[pid]
-            st = entry.get("status", {})
-            if st.get("status_str") == "error":
-                msgs = [m for m in st.get("messages", []) if m[0] == "execution_error"]
-                raise RuntimeError(f"ComfyUI edit error: {json.dumps(msgs)[:600]}")
-            imgs = [i for out in entry.get("outputs", {}).values() for i in out.get("images", [])]
-            if imgs:
-                im = imgs[0]
-                q = f"/view?filename={urllib.request.quote(im['filename'])}&subfolder={urllib.request.quote(im['subfolder'])}&type={im['type']}"
-                png = _get(q, timeout=60)
-                w, h = (struct.unpack(">II", png[16:24]) if len(png) >= 24 and png[:8] == b"\x89PNG\r\n\x1a\n"
-                        else (int(resolution), int(resolution)))
-                return png, {
-                    "seconds": round(time.time() - t, 1),
-                    "width": w,
-                    "height": h,
-                    "seed": seed,
-                    "steps": p["steps"],
-                    "cfg": p["cfg"],
-                    "unet": p["unet"],
-                    "source_images": len(uploaded),
-                    "file": im["filename"],
-                }
-        if time.time() - t > timeout:
-            raise TimeoutError(f"image edit not finished after {timeout}s")
-        time.sleep(1.0)
+    png, im, _entry, seconds = _run_workflow(wf, timeout, "image edit")
+    w, h = (struct.unpack(">II", png[16:24]) if len(png) >= 24 and png[:8] == b"\x89PNG\r\n\x1a\n"
+            else (int(resolution), int(resolution)))
+    return png, {
+        "seconds": seconds,
+        "width": w,
+        "height": h,
+        "seed": seed,
+        "steps": p["steps"],
+        "cfg": p["cfg"],
+        "unet": p["unet"],
+        "source_images": len(uploaded),
+        "file": im["filename"],
+    }
+
+
+# ------------------------------------------------ image-intent & edit-request domain helpers
+# Image "quality" (OpenAI parameter) -> sampling steps; anything else uses DEFAULTS
+IMAGE_QUALITY_STEPS = {"low": 15, "high": 50, "hd": 50}
+IMAGE_GEN_TOOLS = {"generate_image", "edit_image"}
+IMAGE_MODE_HINT = "Image Generation mode is enabled for this message"
+NON_IMAGE_ARTIFACT_TOOLS = frozenset({
+    "generate_slides", "inspect_slides", "edit_presentation",
+    "build_advanced_deck",
+    "generate_family_table",
+    "export_markdown_to_docx", "export_markdown_to_pdf",
+    "run_deep_research",
+    "create_infographic_or_mindmap",
+    "get_market_quote", "compare_tickers",
+})
+IMAGE_EDIT_DIRECT_RE = re.compile(
+    r"\b(edit|modify|retouch|inpaint|outpaint|recolor|restyle|modifie(r|z)?|retouche(r|z)?)\b"
+    r"[^.?!\n]{0,60}?\b(images?|pictures?|photos?|photographs?|illustrations?|portraits?|drawings?|visuels?)\b",
+    re.I,
+)
+IMAGE_EDIT_FOLLOWUP_RE = re.compile(
+    r"\b(add|put|place|give|wear(ing)?|dress|remove|erase|delete|replace|swap|change|turn|transform|"
+    r"convert|make|keep|recolor|restyle|relight|brighten|darken|zoom|extend|crop|"
+    r"ajoute(r|z)?|mets|mettre|enl[èe]ve(r|z)?|supprime(r|z)?|remplace(r|z)?|change(r|z)?|"
+    r"transforme(r|z)?|rends?|rendre|garde(r|z)?|habille(r|z)?)\b",
+    re.I,
+)
+_OCR_EXTRACT_RE = re.compile(
+    r"\b(?:markdown|json|csv|yaml|xml|tsv|table|tables|text|plaintext|summary|bullet|bullets|"
+    r"list|transcript|transcribe|ocr|tableau|texte|résumé|liste)\b",
+    re.I,
+)
+_IMAGE_CONVERT_VERBS_RE = re.compile(
+    r"\b(?:convert|turn|make|transform|transforme(?:r|z)?|rends?|rendre)\b",
+    re.I,
+)
+_IMAGE_EDIT_NOUN_RE = re.compile(
+    r"\b(?:images?|photos?|photographs?|pictures?|portraits?|illustrations?|drawings?|paintings?|"
+    r"backgrounds?|styles?|colou?rs?|sky|sunglasses|lighting|fond|ciel|couleurs?|visuels?)\b",
+    re.I,
+)
+PURE_IMAGE_QUESTION_RE = re.compile(
+    r"^\s*(what|why|who|where|when|which|how\s+(?:many|much|old|long|big|far|does|do|is|are)|is|are|does|do|"
+    r"describe|explain|summarize|summarise|read|extract|transcribe|analyze|analyse|calculate|compute|count|"
+    r"quel(le)?s?|pourquoi|combien|d[ée]cris|explique|lis|extrais|calcule|analyse)\b",
+    re.I,
+)
+_FILE_TAG_RE = re.compile(r"<file\b[^>]*>", re.I)
+_ATTACHED_FILES_RE = re.compile(r"<attached_files>.*?</attached_files>|<file\b[^>]*>", re.S | re.I)
+_OWUI_FILE_URL_RE = re.compile(r"/api/v1/files/[0-9a-fA-F-]+/content")
+_UUID_PAT = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_FILE_URL_UUID_RE = re.compile(rf"""\burl\s*=\s*(["'])({_UUID_PAT})\1""", re.I)
+_FILE_ID_UUID_RE = re.compile(rf"""\bid\s*=\s*(["'])({_UUID_PAT})\1""", re.I)
+_PPTX_REF_RE = re.compile(r"\.(?:pptx|potx)\b", re.I)
+_REMINDER_BLOCKS_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
+_DEFAULT_SCREEN_WORDS_RE = re.compile(
+    r"\b(click|tap|button|where (is|do|can|should)|which (icon|menu|tab|field|button)|"
+    r"coordinates?|on (my|the|this) screen|screenshot|ui element|menu item|checkbox|dropdown)\b",
+    re.I,
+)
+IMAGE_GEN_REQUEST_RE = re.compile(
+    r"(\b(generate|create|make|draw|paint|sketch|illustrate|render|produce|"
+    r"g[ée]n[èe]re(r|z)?|cr[ée]{1,2}(e|r|z)?|fais(-moi)?|faites(-moi)?|dessine(r|z|-moi)?|"
+    r"peins(-moi)?|peindre|illustre(r|z)?)\b"
+    r"[^.?!\n]{0,80}?\b(images?|pictures?|photos?|photographs?|illustrations?|drawings?|paintings?|"
+    r"portraits?|artworks?|wallpapers?|posters?|cartoons?|anime|avatars?|thumbnails?|renders?|"
+    r"dessins?|peintures?|visuels?)\b"
+    r"|^\s*(an?\s+|the\s+|une?\s+|la\s+|le\s+)?(image|picture|photo|photograph|illustration|drawing|painting|"
+    r"portrait|wallpaper|dessin|peinture)\s+(of|showing|depicting|with|de|d['\u2019])\b"
+    r"|^\s*(?:(?:please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|"
+    r"s['\u2019]il\s+(?:te|vous)\s+pla[îi]t|peux[- ]tu|pourrais[- ]tu|pouvez[- ]vous|tu\s+peux)[\s,]+(?:me\s+)?)?"
+    r"(?:draw|paint|sketch|dessine(?:r|z|-moi)?|peins(?:-moi)?|peindre|esquisse(?:r|z|-moi)?)\b"
+    r"(?:\s+(?:me|us))?\s+"
+    r"(?!(?:up|out|on|upon|from|in|into|back|down|near|away|off|over|to|how|why|what|when|where|whether|if|comment|pourquoi)\b)"
+    r"(?!(?:(?:an?|the|my|your|our|some|any|deep|quick|brief|rough|broad|high[- ]level|un|une|des|les?|la|l['\u2019])\s+){0,3}"
+    r"(?:conclusions?|comparisons?|distinctions?|parallels?|lines?|blanks?|attention|breath|inspiration|"
+    r"lessons?|insights?|inferences?|plans?|outlines?|roadmaps?|architectures?|strateg(?:y|ies)|proposals?|"
+    r"summaries?|summary|schemas?|models?|concepts?|ideas?|thoughts?|budget|timelines?|schedules?|agendas?|"
+    r"flow ?charts?|mind ?maps?|infographics?|wireframes?|mockups?|uml|erds?|"
+    r"lots?|straws?|cards?|blood|interest|curtains?|blinds?|"
+    r"parall[èe]les?|comparaisons?|lignes?|limites?|strat[ée]gies?|infographies?|cartes?\s+mentales?|frises?\s+chronologiques?)\b)"
+    r"\w+)",
+    re.I,
+)
+IMAGE_GEN_CODE_EXCLUDE_RE = re.compile(
+    r"(\b(html|css|svg|canvas|webgl2?|webgpu|three\.?js|glsl|shader|javascript|typescript|python|react|vue|"
+    r"code|coding|script|function|component|app|application|website|web ?page|landing page|game|jeu|"
+    r"chart|plot|graph|diagram|mermaid|matplotlib|d3\.?js|pillow|opencv|cli|ascii|screenshot|capture d['\u2019][ée]cran)\b"
+    r"|`)",
+    re.I,
+)
+
+
+def _user_text(content):
+    if isinstance(content, str):
+        parts = [content]
+    else:
+        parts = [b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text"]
+    return _REMINDER_BLOCKS_RE.sub("", "\n".join(parts)).strip()
+
+
+def _has_image(content):
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") in ("image", "image_url") for b in content
+    )
+
+
+def is_image_gen_request(text, *, screen_words_re=None, max_chars=2400):
+    if not text:
+        return False
+    snippet = text[:max_chars]
+    if IMAGE_GEN_CODE_EXCLUDE_RE.search(snippet):
+        return False
+    if screen_words_re is not None and screen_words_re.search(snippet):
+        return False
+    return bool(IMAGE_GEN_REQUEST_RE.search(snippet))
+
+
+def image_kwargs(body, *, quality_steps=None):
+    size = body.get("size")
+    size = None if not size or str(size).lower() == "auto" else str(size)
+    quality = str(body.get("quality") or "").lower()
+    qsteps = IMAGE_QUALITY_STEPS if quality_steps is None else quality_steps
+    raw_steps = body.get("steps")
+    steps = int(raw_steps) if raw_steps not in (None, "") else (qsteps.get(quality) if quality else None)
+    raw_seed = body.get("seed")
+    seed = int(raw_seed) if raw_seed not in (None, "") else None
+    return dict(
+        size=size, aspect=body.get("aspect_ratio"), megapixels=body.get("megapixels"), steps=steps, seed=seed,
+        negative=body.get("negative_prompt"), enhance=body.get("enhance"), unet=body.get("unet"),
+        text_encoder=body.get("text_encoder"), prefix=body.get("filename_prefix"),
+    )
+
+
+def parse_images_edit_request(content_type, raw_bytes):
+    ctype = (content_type or "").strip()
+    if ctype.lower().startswith("multipart/form-data"):
+        hdr = f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", "replace")
+        msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(hdr + raw_bytes)
+        fields, images = {}, []
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            name = part.get_param("name", header="content-disposition") or ""
+            fname = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if fname or name in ("image", "image[]", "images"):
+                if payload:
+                    images.append((payload, fname or "input.png", part.get_content_type() or "image/png"))
+            elif name:
+                fields[name] = payload.decode("utf-8", "replace")
+        return fields, images
+    body = json.loads(raw_bytes or b"{}")
+    images = []
+    raw_imgs = body.get("images") if body.get("images") is not None else body.get("image")
+    if isinstance(raw_imgs, str):
+        raw_imgs = [raw_imgs]
+    for idx, item in enumerate(raw_imgs or [], 1):
+        if isinstance(item, str) and item.strip():
+            s = item.strip()
+            mime = "image/png"
+            if s.startswith("data:") and "," in s:
+                head, s = s.split(",", 1)
+                mime = head[5:].split(";")[0].strip() or "image/png"
+            images.append((base64.b64decode(s), f"input_{idx}.png", mime))
+    return body, images
+
+
+def chat_image_file_urls(messages, *, exclude_tool_names=None, user_text_fn=None):
+    """Collect deduplicated Open WebUI /api/v1/files/<id>/content image URLs in chronological order."""
+    seen, urls = set(), []
+    u_text = user_text_fn or _user_text
+    excluded = NON_IMAGE_ARTIFACT_TOOLS if exclude_tool_names is None else exclude_tool_names
+
+    def _add(url):
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+
+    slide_call_ids = set()
+    for m in messages or []:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
+                if fn in excluded and tc.get("id"):
+                    slide_call_ids.add(tc["id"])
+
+    for m in messages or []:
+        role = m.get("role")
+        if role not in ("user", "tool"):
+            continue
+        if role == "tool" and m.get("tool_call_id") in slide_call_ids:
+            continue
+        raw = m.get("content")
+        txt = u_text(raw) if isinstance(raw, (str, list)) else json.dumps(raw or "", ensure_ascii=False)
+        if not txt:
+            continue
+        if role == "tool":
+            if _PPTX_REF_RE.search(txt):
+                continue
+            for u in _OWUI_FILE_URL_RE.findall(txt):
+                _add(u)
+            continue
+        consumed = set()
+        for tag in _FILE_TAG_RE.findall(txt):
+            is_img = bool(
+                re.search(r'type="image"', tag, re.I)
+                or re.search(r'content_type="image/', tag, re.I)
+                or re.search(r'name="[^"]*\.(?:png|jpe?g|webp|gif|bmp)"', tag, re.I)
+            )
+            has_ctype = bool(re.search(r'content_type="[^"]+"', tag, re.I))
+            m_u = _OWUI_FILE_URL_RE.search(tag)
+            if m_u:
+                u = m_u.group(0)
+                consumed.add(u)
+                if is_img or not has_ctype:
+                    _add(u)
+            elif is_img:
+                m_uuid = _FILE_URL_UUID_RE.search(tag) or _FILE_ID_UUID_RE.search(tag)
+                if m_uuid:
+                    _add(m_uuid.group(2))
+        for u in _OWUI_FILE_URL_RE.findall(txt):
+            if u not in consumed:
+                _add(u)
+    return urls
+
+
+def has_prior_or_attached_image(messages, *, exclude_tool_names=None, user_text_fn=None, has_image_fn=None):
+    if chat_image_file_urls(messages, exclude_tool_names=exclude_tool_names, user_text_fn=user_text_fn):
+        return True
+    has_img = has_image_fn or _has_image
+    for m in messages or []:
+        if has_img(m.get("content")):
+            return True
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
+                if fn in IMAGE_GEN_TOOLS:
+                    return True
+    return False
+
+
+def has_image_gen_intent(
+    body,
+    *,
+    screen_words_re=None,
+    max_chars=2400,
+    user_text_fn=None,
+    has_image_fn=None,
+    exclude_tool_names=None,
+):
+    """True when the user explicitly asked to generate/edit an image (EN/FR), toggled Open WebUI's Image switch,
+    issued an edit follow-up on a prior/attached image, or is continuing right after generate_image/edit_image ran."""
+    u_text = user_text_fn or _user_text
+    screen_re = _DEFAULT_SCREEN_WORDS_RE if screen_words_re is None else screen_words_re
+    msgs = body.get("messages") or []
+    for m in msgs:
+        if m.get("role") in ("system", "developer") and IMAGE_MODE_HINT in u_text(m.get("content")):
+            return True
+    last_u_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"), None)
+    if last_u_idx is None:
+        return False
+    for m in msgs[last_u_idx + 1:]:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") or {}).get("name") or tc.get("name") or ""
+                if fn in IMAGE_GEN_TOOLS:
+                    return True
+    txt = _ATTACHED_FILES_RE.sub("", u_text(msgs[last_u_idx].get("content"))).strip()
+    if is_image_gen_request(txt, max_chars=max_chars):
+        return True
+    snippet = txt[:max_chars]
+    if not snippet or IMAGE_GEN_CODE_EXCLUDE_RE.search(snippet) or (screen_re and screen_re.search(snippet)):
+        return False
+    if IMAGE_EDIT_DIRECT_RE.search(snippet):
+        return True
+    if (
+        has_prior_or_attached_image(
+            msgs,
+            exclude_tool_names=exclude_tool_names,
+            user_text_fn=u_text,
+            has_image_fn=has_image_fn,
+        )
+        and not PURE_IMAGE_QUESTION_RE.search(snippet)
+        and IMAGE_EDIT_FOLLOWUP_RE.search(snippet)
+    ):
+        if (
+            _IMAGE_CONVERT_VERBS_RE.search(snippet)
+            and _OCR_EXTRACT_RE.search(snippet)
+            and not _IMAGE_EDIT_NOUN_RE.search(snippet)
+        ):
+            return False
+        return True
+    return False

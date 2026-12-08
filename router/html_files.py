@@ -9,6 +9,7 @@ Files are served by a small separate server (127.0.0.1:4001; `tailscale serve --
 tailnet only). A separate port is a separate browser origin: a generated page cannot read Open WebUI's login token or
 call the router's API with it.
 """
+import http.client
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -28,6 +30,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 import local_guard  # noqa: E402  (refuses foreign hosts / disallowed origins)
+import rich_ui      # noqa: E402  (native Open WebUI SSE status events)
 
 GENERATED_DIR = Path.home() / "AI" / "generated"
 FILES_HOST, FILES_PORT = "127.0.0.1", int(os.environ.get("HTML_FILES_PORT", "4001"))
@@ -54,6 +57,10 @@ _base = {"url": None, "at": 0.0}
 _base_lock = threading.Lock()
 PUBLIC_BASE_TTL_S = 3600
 STREAM_CHUNK_SIZE = 65536
+LINE_REF = re.compile(r"\blines?\s+(\d{1,5})\b", re.I)
+EXCERPT_RADIUS = 10
+_REMINDER_BLOCKS = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
+HTML_REPAIR_THINK_BUDGET = 3000
 
 
 def extract_html(text):
@@ -346,12 +353,260 @@ def format_footer(path, rel, res, merged_blocks=0, auto_repaired=False):
     return "\n\n".join(md), info
 
 
-def footer(answer_text, base_html=None):
-    """(markdown to append to the answer, log info) or (None, None) when the answer holds no HTML / applicable patch."""
-    html, path, rel, res, merged = resolve_and_check(answer_text, base_html=base_html)
+def _user_text(content):
+    if isinstance(content, str):
+        parts = [content]
+    else:
+        parts = [b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text"]
+    return _REMINDER_BLOCKS.sub("", "\n".join(parts)).strip()
+
+
+def add_code_excerpts(body, *, user_text_fn=None):
+    """'... (line 601, called from line 999)' in the user's message: attach those lines of the app from this chat,
+    numbered, so the coding model does not try to count 1,300+ lines from memory and loop."""
+    utext = user_text_fn or _user_text
+    messages = (body or {}).get("messages") or []
+    idx = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+    if idx is None:
+        return None
+    nums = sorted({int(n) for n in LINE_REF.findall(utext(messages[idx].get("content")))})[:4]
+    if not nums:
+        return None
+    html = next(
+        (
+            h
+            for h in (
+                extract_html(utext(m.get("content")))
+                for m in reversed(messages[:idx])
+                if m.get("role") == "assistant"
+            )
+            if h
+        ),
+        None,
+    )
     if not html:
-        return None, None
-    return format_footer(path, rel, res, merged_blocks=merged)
+        return None
+    lines = html.split("\n")
+    parts = []
+    for n in nums:
+        if 1 <= n <= len(lines):
+            lo, hi = max(1, n - EXCERPT_RADIUS), min(len(lines), n + EXCERPT_RADIUS)
+            parts.append(
+                f"Lines {lo}-{hi}:\n```\n"
+                + "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(lo, hi + 1))
+                + "\n```"
+            )
+    if not parts:
+        return None
+    note = (
+        "\n\n[Added by the router: the lines mentioned above, from the latest version of the file in this chat "
+        f"({len(lines)} lines), with their real line numbers. Do not count lines yourself.]\n\n"
+        + "\n\n".join(parts)
+    )
+    c = messages[idx].get("content")
+    if isinstance(c, list):
+        c.append({"type": "text", "text": note})
+    else:
+        messages[idx]["content"] = str(c or "") + note
+    return nums
+
+
+def auto_repair_html_once(
+    orig_html,
+    report,
+    model,
+    *,
+    path=None,
+    lmstudio_host="127.0.0.1",
+    lmstudio_port=1234,
+    think_budget=HTML_REPAIR_THINK_BUDGET,
+    max_attempts=2,
+    timeout_s=240,
+    log_fn=None,
+    count_internal_fn=None,
+    check_fn=None,
+):
+    """Targeted surgical fix pass(es) on the already-loaded coding model when html_check.js catches an error.
+    Runs a 2nd pass strictly when pass 1 fixed a parse-time SyntaxError and uncovered a runtime/overlay issue.
+    Returns `(html, report, improved)`."""
+    if not orig_html:
+        return orig_html, report, False
+    cur_html, cur_res, improved = orig_html, report, False
+    if (cur_res or {}).get("failed") or (not (cur_res or {}).get("errors") and not (cur_res or {}).get("covered")):
+        return cur_html, cur_res, False
+    checker = check_fn or check
+    attempts = max(1, int(max_attempts))
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="html-repair-") if path is None else None
+    try:
+        target_path = Path(tmp_ctx.name) / "repair.html" if tmp_ctx is not None else Path(path)
+        for attempt in range(attempts):
+            errs = list((cur_res or {}).get("errors") or [])
+            covered = (cur_res or {}).get("covered")
+            if (cur_res or {}).get("failed") or (not errs and not covered):
+                break
+            excerpts = numbered_error_excerpts(cur_html, errs, covered=covered, radius=16)
+            prob_lines = [f"- {e}" for e in errs[:4]]
+            if covered:
+                prob_lines.append(
+                    f"- After startup, the page remains covered behind `{covered}` (likely stuck overlay/handler)."
+                )
+            ctx = excerpts if excerpts else f"Full HTML ({len(cur_html.splitlines())} lines):\n```html\n{cur_html}\n```"
+            prompt = (
+                "Fix the JavaScript/HTML runtime or syntax error(s) in this single-file browser app using minimal exact "
+                "`<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` patch block(s). Do NOT rewrite the whole file and do NOT "
+                "include line-number prefixes (`  123| `) inside SEARCH or REPLACE.\n\n"
+                "Browser check findings:\n" + "\n".join(prob_lines) + "\n\n" + ctx
+            )
+            rbody = {
+                "model": model,
+                "stream": False,
+                "max_tokens": int(think_budget) + 6144,
+                "thinking": {"type": "enabled", "budget_tokens": int(think_budget)},
+                "system": "Output only exact `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` patch blocks that fix the error.",
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            conn = http.client.HTTPConnection(lmstudio_host, lmstudio_port, timeout=timeout_s)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages",
+                    json.dumps(rbody).encode(),
+                    {"Content-Type": "application/json", "anthropic-version": "2023-06-01"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status != 200:
+                    break
+                rdata = json.loads(raw)
+                if count_internal_fn:
+                    count_internal_fn(rdata, model, "html auto-repair")
+                reply_txt = "".join(
+                    b.get("text", "") for b in (rdata.get("content") or []) if isinstance(b, dict) and b.get("type") == "text"
+                )
+                cand_html, applied, _tot = apply_search_replace(cur_html, reply_txt)
+                if not cand_html:
+                    cand_html = extract_html(reply_txt)
+                if not cand_html or cand_html == cur_html:
+                    break
+                target_path.write_text(cand_html, encoding="utf-8")
+                new_res = checker(target_path)
+                old_bad = (len(errs), 1 if covered else 0)
+                new_errs = list((new_res or {}).get("errors") or [])
+                new_bad = (len(new_errs), 1 if (new_res or {}).get("covered") else 0)
+                if new_res and not new_res.get("failed") and new_bad < old_bad:
+                    if log_fn:
+                        log_fn(
+                            f"html auto-repair pass {attempt + 1} succeeded ({model}, {applied} patch block(s)): "
+                            f"{old_bad} -> {new_bad}"
+                        )
+                    had_syntax = any("SyntaxError" in str(e) for e in errs)
+                    still_syntax = any("SyntaxError" in str(e) for e in new_errs)
+                    cur_html, cur_res, improved = cand_html, new_res, True
+                    if (
+                        attempt + 1 < attempts
+                        and had_syntax
+                        and not still_syntax
+                        and (new_errs or new_res.get("covered"))
+                    ):
+                        continue
+                    break
+                target_path.write_text(cur_html, encoding="utf-8")
+                if log_fn:
+                    log_fn(f"html auto-repair pass {attempt + 1} did not improve ({old_bad} -> {new_bad}); reverted")
+                break
+            except Exception as e:
+                try:
+                    target_path.write_text(cur_html, encoding="utf-8")
+                except OSError:
+                    pass
+                if log_fn:
+                    log_fn(f"html auto-repair pass {attempt + 1} failed ({e.__class__.__name__}: {e})")
+                break
+            finally:
+                conn.close()
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+    return cur_html, cur_res, improved
+
+
+def _has_structured_response_format(body):
+    rf = body.get("response_format") if isinstance(body, dict) else None
+    return isinstance(rf, dict) and rf.get("type") in ("json_schema", "json_object")
+
+
+def html_footer_with_repair(
+    text,
+    body,
+    model,
+    *,
+    entry=None,
+    is_internal_fn=None,
+    has_external_tools_fn=None,
+    repair_models=None,
+    emit_fn=None,
+    status_fn=None,
+    repair_fn=None,
+    log_fn=None,
+):
+    """Resolve complete HTML or surgical SEARCH/REPLACE patches, verify in headless Chromium, run targeted
+    auto-repair when errors/stuck overlays are detected, update `entry` metadata, and return the Markdown footer."""
+    if is_internal_fn and is_internal_fn(body):
+        return None
+    if has_external_tools_fn and has_external_tools_fn(body):
+        return None
+    if _has_structured_response_format(body):
+        return None
+    low = (text or "").lower()
+    if (
+        "</html>" not in low
+        and ">>>>>>> replace" not in low
+        and (">>>>>" not in low or not SEARCH_REPLACE_RE.search((text or "").replace("\r\n", "\n")))
+    ):
+        return None
+    try:
+        if status_fn:
+            status_fn(rich_ui.status_event("🧪 Verifying generated app in headless Chromium…", done=False))
+        msgs = (body.get("messages") or []) if isinstance(body, dict) else []
+        base_html = find_latest_html(msgs, min_lines=30)
+        html, path, rel, res, merged = resolve_and_check(text, base_html=base_html)
+        if not html:
+            if status_fn:
+                status_fn(rich_ui.status_event("Ready", done=True, hidden=True))
+            return None
+        auto_repaired = False
+        errs = list((res or {}).get("errors") or [])
+        covered = (res or {}).get("covered")
+        can_repair = (repair_models is None) or (model in repair_models)
+        if res and not res.get("failed") and (errs or covered) and can_repair:
+            issue = errs[0][:110] if errs else f"stuck behind {covered}"
+            if status_fn:
+                status_fn(rich_ui.status_event(f"🔧 Auto-repairing browser error ({issue[:60]})…", done=False))
+            if emit_fn:
+                emit_fn(
+                    f"\n\n> 🔧 **Browser self-check caught an issue** (`{issue}`) — running 1 automatic fix pass...\n"
+                )
+            if repair_fn is not None:
+                html, res, auto_repaired = repair_fn(html, res, model, path=path)
+            else:
+                html, res, auto_repaired = auto_repair_html_once(html, res, model, path=path, log_fn=log_fn)
+        if status_fn:
+            final_errs = list((res or {}).get("errors") or [])
+            ok_check = bool(res and not res.get("failed") and not final_errs and not (res or {}).get("covered"))
+            status_fn(
+                rich_ui.status_event(
+                    "✅ Verified in headless Chromium" if ok_check else "🧪 Browser check completed",
+                    done=True,
+                )
+            )
+        md, info = format_footer(path, rel, res, merged_blocks=merged, auto_repaired=auto_repaired)
+        if entry is not None and info:
+            entry.update(info)
+        return md
+    except Exception as e:
+        if log_fn:
+            log_fn(f"html_files failed: {e.__class__.__name__}: {e}")
+        return None
 
 
 # ---------------------------------------------------------------- file server (127.0.0.1:4001, GET/HEAD only)
