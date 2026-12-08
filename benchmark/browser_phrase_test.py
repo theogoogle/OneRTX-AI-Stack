@@ -111,25 +111,51 @@ def evaluate(name, browse_items, question_items):
         print(f"  [FALSE LAUNCH]  {t}")
     for t in fn_list:
         print(f"  [MISSED BROWSE] {t}")
+    assert not fn_list and not fp_list, (
+        f"{name} failed: {len(fn_list)}/{len(browse_items)} missed browse, "
+        f"{len(fp_list)}/{len(question_items)} false launches"
+    )
     return tp, len(browse_items), len(fp_list), len(question_items)
 
 
 if __name__ == "__main__":
-    evaluate("DEV SET (is_browser_task)", DEV_BROWSE, DEV_QUESTIONS)
-    print()
-    evaluate("HELD-OUT SET (is_browser_task)", HELDOUT_BROWSE, HELDOUT_QUESTIONS)
-    print()
+    failures = []
+    for label, b_items, q_items in (
+        ("DEV SET (is_browser_task)", DEV_BROWSE, DEV_QUESTIONS),
+        ("HELD-OUT SET (is_browser_task)", HELDOUT_BROWSE, HELDOUT_QUESTIONS),
+    ):
+        try:
+            evaluate(label, b_items, q_items)
+        except AssertionError as exc:
+            failures.append(str(exc))
+        print()
+
     # Verify through router.decide() with model="fast" (or a direct model)
-    router_b_ok = sum(
-        1 for t in (DEV_BROWSE + HELDOUT_BROWSE)
+    all_browse = DEV_BROWSE + HELDOUT_BROWSE
+    all_questions = DEV_QUESTIONS + HELDOUT_QUESTIONS
+    router_b_miss = [
+        t for t in all_browse
+        if router.decide({"model": "fast", "messages": [{"role": "user", "content": t}]}, "openai")[0] != "screen"
+    ]
+    router_q_fp_list = [
+        t for t in all_questions
         if router.decide({"model": "fast", "messages": [{"role": "user", "content": t}]}, "openai")[0] == "screen"
-    )
-    router_q_fp = sum(
-        1 for t in (DEV_QUESTIONS + HELDOUT_QUESTIONS)
-        if router.decide({"model": "fast", "messages": [{"role": "user", "content": t}]}, "openai")[0] == "screen"
-    )
-    print(f"=== router.decide(model='fast') across all 60 cases: "
-          f"{router_b_ok}/30 browse -> screen, {router_q_fp}/30 false launches ===")
+    ]
+    router_b_ok = len(all_browse) - len(router_b_miss)
+    router_q_fp = len(router_q_fp_list)
+    print(f"=== router.decide(model='fast') across all {len(all_browse) + len(all_questions)} cases: "
+          f"{router_b_ok}/{len(all_browse)} browse -> screen, {router_q_fp}/{len(all_questions)} false launches ===")
+    for t in router_q_fp_list:
+        print(f"  [ROUTER FALSE LAUNCH]  {t}")
+    for t in router_b_miss:
+        print(f"  [ROUTER MISSED BROWSE] {t}")
+    try:
+        assert router_b_ok == len(all_browse) and router_q_fp == 0, (
+            f"router.decide(model='fast') failed: {len(router_b_miss)}/{len(all_browse)} missed browse, "
+            f"{router_q_fp}/{len(all_questions)} false launches"
+        )
+    except AssertionError as exc:
+        failures.append(str(exc))
 
     # Verify Open WebUI Browser Use MCP toggles route via router's built-in Playwright loop
     # (collapses exploration into one thinking dropdown) + `go on timeout` detection.
@@ -157,15 +183,24 @@ if __name__ == "__main__":
         ],
         "tools": owui_headed_tools,
     }
-    assert northcua_harness.has_openwebui_playwright_tools(b_headed) == (True, True)
-    assert northcua_harness.has_openwebui_playwright_tools(b_headless) == (True, False)
-    assert northcua_harness.has_openwebui_playwright_tools(b_standalone) == (False, False)
-    assert northcua_harness.should_run_browser_loop(b_headed, "check timeout london") == ("playwright", True)
-    assert northcua_harness.should_run_browser_loop(b_headless, "check timeout london") == ("playwright", False)
-    assert northcua_harness.should_run_browser_loop(b_standalone, "check timeout london") == (None, True)
-    assert northcua_harness.should_run_browser_loop(b_followup, "Which one is cheaper?") == (None, True)
-    assert northcua_harness.is_browser_task("go on timeout and find what's happening next weekend") is True
-    assert northcua_harness.extract_start_url("go on timeout and find what's happening next weekend") == "https://www.timeout.com/london"
-    assert northcua_harness.is_browser_task("can you go on a walk tomorrow?") is False
-    print("=== Open WebUI Browser Use collapsible loop & Time Out phrase checks: 10/10 PASSED ===")
+    try:
+        assert northcua_harness.has_openwebui_playwright_tools(b_headed) == (True, True)
+        assert northcua_harness.has_openwebui_playwright_tools(b_headless) == (True, False)
+        assert northcua_harness.has_openwebui_playwright_tools(b_standalone) == (False, False)
+        assert northcua_harness.should_run_browser_loop(b_headed, "check timeout london") == ("playwright", True)
+        assert northcua_harness.should_run_browser_loop(b_headless, "check timeout london") == ("playwright", False)
+        assert northcua_harness.should_run_browser_loop(b_standalone, "check timeout london") == (None, True)
+        assert northcua_harness.should_run_browser_loop(b_followup, "Which one is cheaper?") == (None, True)
+        assert northcua_harness.is_browser_task("go on timeout and find what's happening next weekend") is True
+        assert northcua_harness.extract_start_url("go on timeout and find what's happening next weekend") == "https://www.timeout.com/london"
+        assert northcua_harness.is_browser_task("can you go on a walk tomorrow?") is False
+        print("=== Open WebUI Browser Use collapsible loop & Time Out phrase checks: 10/10 PASSED ===")
+    except AssertionError as exc:
+        failures.append(f"Open WebUI Browser Use / Time Out check failed: {exc}")
+
+    if failures:
+        print("\nFAILURES:", file=sys.stderr)
+        for msg in failures:
+            print(f"  - {msg}", file=sys.stderr)
+        sys.exit(1)
 

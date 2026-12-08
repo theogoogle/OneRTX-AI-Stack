@@ -1503,7 +1503,7 @@ def _run_build_script(py312: str, work_dir: Path, script_path: Path) -> tuple[bo
 
 
 def _run_visual_qa(py312: str, pptx_path: Path, preview_dir: Path, run_vision: bool = True) -> dict:
-    """Invoke pptx_studio helpers under system Python 3.12 (PyMuPDF + LibreOffice + Gemma 4 Vision QA)."""
+    """Invoke pptx_studio helpers under system Python 3.12 (PyMuPDF + LibreOffice + Qwen 4 Vision QA)."""
     helper = (
         "import json, sys\n"
         "from pathlib import Path\n"
@@ -1740,12 +1740,12 @@ class Tools:
                 f"I couldn't build the advanced deck: {run_msg[:500]}"
             )
 
-        # 5. LibreOffice render + Geometry Audit + Gemma 4 Vision QA
+        # 5. LibreOffice render + Geometry Audit + Qwen 4 Vision QA
         preview_dir = work_dir / "preview_v1"
         qa = None
         polished = False
         try:
-            await self._emit(__event_emitter__, "👁️ Rendering slides (LibreOffice) & running Gemma 4 Vision QA…", done=False)
+            await self._emit(__event_emitter__, "👁️ Rendering slides (LibreOffice) & running Qwen 4 Vision QA…", done=False)
             qa = await asyncio.to_thread(_run_visual_qa, py312, pptx_path, preview_dir, self.valves.enable_vision_qa)
             log_lines.append(f"qa_v1_issues={len((qa.get('audit') or {}).get('issues') or [])}: {(qa.get('audit') or {}).get('issues')}")
             log_lines.append(f"qa_v1_critique:\n{qa.get('critique') or ''}")

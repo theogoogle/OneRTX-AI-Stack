@@ -51,7 +51,7 @@ def make_mock_lmstudio():
                     {"id": "lfm3-1.7b", "state": "loaded"},
                     {"id": "qwen3.5-4b", "state": "loaded"},
                     {"id": "gemma-4-12b-it-qat", "state": "loaded"},
-                    {"id": "qwen3.6-35b-a3b", "state": "loaded"},
+                    {"id": "qwen4-35b-a3b", "state": "loaded"},
                 ]
                 return self._reply(200, {"object": "list", "data": models})
             self._reply(404, {"error": "not found"})
@@ -70,8 +70,9 @@ def make_mock_lmstudio():
                     content = json.dumps({"tools": ["search_emails"], "tier": "deep"})
                 else:
                     content = json.dumps({"tools": [], "tier": "fast"})
-            elif rf_name == "label":
-                content = json.dumps({"label": "code" if ("python" in low or "cli" in low) else "fast"})
+            elif rf_name in ("route", "label"):
+                cat = "code" if ("python" in low or "cli" in low) else "fast"
+                content = json.dumps({"category": cat} if rf_name == "route" else {"label": cat})
             elif rf_name == "coding_route":
                 content = json.dumps({"shape": "opencode" if ("multi-file" in low or "pytest" in low) else "chat", "domain": "logic_ui"})
             elif rf_name == "web":
@@ -396,7 +397,8 @@ def verify_live_router(install_dir: Path, router_port: int, lms_port: int) -> No
 
         # route-check tests (everyday vs multi-file coding)
         st_rc1, raw_rc1 = http_req(router_port, "POST", "/route-check", {"messages": [{"role": "user", "content": "What is the capital of Japan?"}]})
-        assert st_rc1 == 200 and json.loads(raw_rc1).get("dispatch") == "chat", (st_rc1, raw_rc1)
+        rc1 = json.loads(raw_rc1) if st_rc1 == 200 else {}
+        assert st_rc1 == 200 and rc1.get("dispatch") == "chat" and "unavailable" not in str(rc1.get("reason", "")).lower(), (st_rc1, raw_rc1)
         st_rc2, raw_rc2 = http_req(router_port, "POST", "/route-check", {"messages": [{"role": "user", "content": "Build a multi-file CLI project in Python with pytest unit tests"}]})
         assert st_rc2 == 200 and json.loads(raw_rc2).get("dispatch") == "opencode", (st_rc2, raw_rc2)
         print("[PASS] POST /route-check (everyday -> chat, multi-file CLI -> opencode)")

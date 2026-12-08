@@ -1,7 +1,7 @@
 """
 title: The Family Table
 author: Local AI Stack
-description: Generate the 100% local daily family broadsheet PDF (Met Office + Google Calendar/Gmail/Sheets OAuth + live Tavily research + local Pro + Gemma 4 Vision QA) and save a ready-to-send Gmail draft.
+description: Generate the 100% local daily family broadsheet PDF (Met Office + Google Calendar/Gmail/Sheets OAuth + live Tavily research + local Pro + Qwen 4 Vision QA) and save a ready-to-send Gmail draft.
 version: 1.0.0
 license: MIT
 """
@@ -97,7 +97,7 @@ class Tools:
     class Valves(BaseModel):
         enable_vision_qa: bool = Field(
             default=True,
-            description="Inspect the rendered broadsheet PNG with local Gemma 4 Vision QA before saving the Gmail draft.",
+            description="Inspect the rendered broadsheet PNG with local Qwen 4 Vision QA before saving the Gmail draft.",
         )
         default_create_draft: bool = Field(
             default=True,
@@ -139,7 +139,7 @@ class Tools:
         """
         Generate the 100% local daily family broadsheet PDF ("The Family Table") using live Met Office weather,
         Google Calendar, Gmail threads, Google Sheets Memory Tracker, live Tavily web research, local Pro synthesis,
-        Gemma 4 Vision QA, and optional Gmail draft creation.
+        Qwen 4 Vision QA, and optional Gmail draft creation.
 
         :param target_date: Target edition date: 'auto' (today before noon, tomorrow from noon), 'today', 'tomorrow', or 'YYYY-MM-DD'.
         :param create_draft: If true, creates or updates the ready-to-send Gmail draft with the PDF attached.
@@ -292,7 +292,7 @@ class Tools:
             else "Gmail draft skipped"
         )
         vqa = res.get("vision_qa") or {}
-        qa_note = f"Gemma 4 Vision QA: **{vqa.get('verdict', 'N/A')}**" + (
+        qa_note = f"Qwen 4 Vision QA: **{vqa.get('verdict', 'N/A')}**" + (
             " · layout polished" if res.get("polished_layout") else ""
         )
         render = res.get("render") or {}

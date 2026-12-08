@@ -24,7 +24,7 @@ $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW = '220000'
 $env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = '32768'
 $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
 # One entry in Open WebUI's model picker: its own settings folder (availableModels = default only; the user's normal
-# Claude Code keeps ~\.claude), and no 1M-context variant (router overflows >45K to Pro 256K automatically)
+# Claude Code keeps ~\.claude), and no 1M-context variant (Qwen 4 35B-A3B already has 262K native context)
 $env:CLAUDE_CONFIG_DIR = Join-Path $here 'claude-config'
 $env:CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
 # make_3d_scene (AI\scene3d) takes 3-10 minutes: allow tool calls up to 30 minutes

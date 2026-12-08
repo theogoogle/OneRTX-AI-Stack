@@ -9,15 +9,13 @@ import json
 import os
 import queue
 import re
-import select
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -512,29 +510,23 @@ def _run_story_narration(body: dict, emit_fn, cancel_check):
     }
 
 
-def _refused_reason(headers) -> str:
-    host = local_guard._hostname(headers.get("Host"))
-    if host not in local_guard.LOCAL_HOSTNAMES:
-        return f"host {headers.get('Host')!r} is not this machine"
-    origin = headers.get("Origin")
-    if origin is not None:
-        norm = origin.strip().lower().rstrip("/")
-        allowed = set(local_guard.ALLOWED_ORIGINS) | {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
-        if norm not in allowed:
-            return f"requests from web pages ({origin!r}) are not accepted"
-    return ""
+STUDIO_EXTRA_ORIGINS = (
+    f"http://127.0.0.1:{PORT}",
+    f"http://localhost:{PORT}",
+    f"http://[::1]:{PORT}",
+)
 
 
-def _socket_disconnected(sock) -> bool:
-    if sock is None:
-        return False
-    try:
-        r, _, _ = select.select([sock], [], [], 0)
-        if not r:
-            return False
-        return sock.recv(1, socket.MSG_PEEK) == b""
-    except OSError:
-        return True
+def _refused_reason(headers, method: str = "GET") -> str:
+    return local_guard.refuse_reason(
+        headers,
+        extra_origins=STUDIO_EXTRA_ORIGINS,
+        block_cross_site=True,
+        allow_cross_site_nav=(str(method).upper() == "GET"),
+    ) or ""
+
+
+_socket_disconnected = local_guard.socket_disconnected
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -544,7 +536,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _refused(self) -> bool:
-        reason = _refused_reason(self.headers)
+        reason = _refused_reason(self.headers, method=self.command)
         if reason:
             log(f"REFUSED {self.command} {self.path[:80]}: {reason}")
             self._send(403, json.dumps({"error": reason}).encode(), "application/json")
@@ -740,15 +732,6 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": f"not found: {path}"})
 
 
-class ExclusiveServer(ThreadingHTTPServer):
-    allow_reuse_address = False
-
-    def server_bind(self):
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
-
-
 def already_running() -> bool:
     import http.client
     try:
@@ -767,11 +750,10 @@ def main():
         log(f"voice-tts: already listening on :{PORT}, exiting")
         return
     try:
-        srv = ExclusiveServer((HOST, PORT), Handler)
+        srv = local_guard.ExclusiveServer((HOST, PORT), Handler)
     except OSError as e:
         log(f"voice-tts: cannot bind :{PORT} ({e}), exiting")
         return
-    srv.daemon_threads = True
     threading.Thread(target=_idle_watchdog, daemon=True, name="tts-idle").start()
     log(f"voice-tts listening on http://{HOST}:{PORT}")
     srv.serve_forever()

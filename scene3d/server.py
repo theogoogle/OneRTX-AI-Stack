@@ -1,6 +1,6 @@
 """make_3d_scene: an MCP tool (stdio) for the coding agents (Open Code, Claude Code) in Open WebUI.
 
-The agent (Qwen3.8 IQ3_S) calls it when a project needs a 3D world. The tool asks the specialised 3D coder
+The agent (Qwen 4 35B-A3B) calls it when a project needs a 3D world. The tool asks the specialised 3D coder
 (qwen3.5-4b-3d-coder, Three.js scenes) through the router (thinking cap, loop stop and stall watchdog apply), saves the
 HTML inside the projects folder, runs the headless browser check, and returns the result. The agent then builds the
 app logic on top. Why (2026-11-08): the 3D coder makes far better-looking scenes than general coding models, but it only
@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("SCENE3D_ROOT") or Path.home() / "AI" / "projects").resolve()
 ROUTER_HOST, ROUTER_PORT = "127.0.0.1", 4000
 MODEL = "qwen3.5-4b-3d-coder"
-REPAIR_MODEL = "deep"             # Pro (Qwen3.6 35B-A3B at ~45 tok/s): fast 1-turn surgical JS syntax/runtime repair
+REPAIR_MODEL = "deep"             # Pro (Qwen 4 35B-A3B at ~37 tok/s): fast 1-turn surgical JS syntax/runtime repair
 TIMEOUT_S = 1500
 PLAYWRIGHT = Path.home() / "AI" / "playwright-mcp" / "node_modules" / "playwright"
 SCRIPTS_DIR = Path.home() / ".lmstudio" / "scripts"
@@ -129,7 +129,7 @@ def ask_3d_coder(prompt):
 
 
 def auto_repair_scene(path, html, chk):
-    """Targeted surgical fix pass(es) via Pro (45 tok/s) when the 3D coder leaves a JS syntax/runtime error.
+    """Targeted surgical fix pass(es) via Pro (Qwen 4 35B-A3B) when the 3D coder leaves a JS syntax/runtime error.
     Runs a 2nd pass strictly when pass 1 fixed a parse-time SyntaxError and uncovered a runtime/overlay issue."""
     cur_html, cur_chk, improved = html, chk, False
     for attempt in range(2):

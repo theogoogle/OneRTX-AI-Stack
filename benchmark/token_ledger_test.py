@@ -12,6 +12,7 @@ import csv
 import http.client
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -149,86 +150,98 @@ def wait_rows(n, timeout=10):
 
 
 def main():
-    serve(FakeLMStudio, FAKE_PORT)
-    serve(router.Handler, ROUTER_PORT)
-    msg = lambda t: [{"role": "user", "content": t}]
-    results = []
+    srv_fake = serve(FakeLMStudio, FAKE_PORT)
+    srv_router = serve(router.Handler, ROUTER_PORT)
+    try:
+        msg = lambda t: [{"role": "user", "content": t}]
+        results = []
 
-    def check(name, fn, expect, exact=True):
+        def check(name, fn, expect, exact=True):
+            before = len(rows())
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                results.append((name, False, f"request failed: {e.__class__.__name__}: {e}"))
+                return
+            wait_rows(before + len(expect))
+            time.sleep(0.7)   # a double count would land here
+            new = rows()[before:]
+            match = lambda r, exp: all(str(r.get(k)) == str(v) for k, v in exp.items())
+            if exact:
+                ok = len(new) == len(expect) and all(match(r, e) for r, e in zip(new, expect))
+            else:
+                ok = all(any(match(r, e) for r in new) for e in expect)
+            shown = [{k: r[k] for k in ("source", "client", "door", "tier", "model", "input_tokens", "output_tokens",
+                                         "estimated")} for r in new]
+            results.append((name, ok, json.dumps(shown)))
+
+        check("openai stream (passthrough)",
+              lambda: post("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": msg("hi")}),
+              [{"source": "request", "door": "openai", "model": "test-model", "input_tokens": 101, "output_tokens": 33,
+                "estimated": 0, "client": "test-script/1.0"}])
+        check("openai non-stream (passthrough)",
+              lambda: post("/v1/chat/completions", {"model": "test-model", "messages": msg("hi")}),
+              [{"source": "request", "input_tokens": 11, "output_tokens": 7, "estimated": 0}])
+        check("anthropic stream (Claude Code UA)",
+              lambda: post("/v1/messages", {"model": "local-fast", "stream": True, "max_tokens": 50, "messages": msg("hi")},
+                           ua="claude-cli/2.1.0 (external, cli)"),
+              [{"source": "router internal", "tier": "web decide"},   # the web decision is a real model call too
+               {"source": "request", "door": "anthropic", "client": "Claude Code", "input_tokens": 202,
+                "output_tokens": 44, "estimated": 0}])
+        check("anthropic non-stream",
+              lambda: post("/v1/messages", {"model": "local-fast", "max_tokens": 50, "messages": msg("hi")}),
+              [{"source": "request", "door": "anthropic", "input_tokens": 21, "output_tokens": 9}])
+        check("translated thinking tier (think, OpenAI door, Open WebUI UA)",
+              lambda: post("/v1/chat/completions", {"model": "think", "stream": True, "messages": msg("hi")},
+                           ua="Python/3.11 aiohttp/3.12.15"),
+              [{"source": "request", "client": "Open WebUI", "tier": "think", "input_tokens": 202, "output_tokens": 44,
+                "estimated": 0}])
+        check("client disconnects mid-stream (partial, estimated)",
+              lambda: (post("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": msg("SLOW")},
+                            disconnect_after=600), time.sleep(1.5)),
+              [{"source": "request", "model": "test-model", "estimated": 1}])
+        check("auto: labeller call counted as router internal, then the answer",
+              lambda: post("/v1/chat/completions", {"model": "auto", "stream": True,
+                                                    "messages": msg("what is the capital of france")}),
+              [{"source": "router internal", "client": "router", "model": router.ROUTER_MODEL, "input_tokens": 11,
+                "output_tokens": 7},
+               {"source": "request", "door": "openai", "estimated": 0}], exact=False)
+
+        # the built-in Playwright browser loop talks to LM Studio directly: it records each step itself
+        import northcua_harness
         before = len(rows())
-        try:
-            fn()
-        except Exception as e:  # noqa: BLE001
-            results.append((name, False, f"request failed: {e.__class__.__name__}: {e}"))
-            return
-        wait_rows(before + len(expect))
-        time.sleep(0.7)   # a double count would land here
+        northcua_harness._count_step_tokens("northcua-nano", {"prompt_tokens": 900, "completion_tokens": 120},
+                                            [{"role": "user", "content": "x"}], "think", "answer", {}, time.time())
+        northcua_harness._count_step_tokens("northcua-nano", None, [{"role": "user", "content": "y" * 380}],
+                                            "t" * 190, "a" * 190, {}, time.time())
         new = rows()[before:]
-        match = lambda r, exp: all(str(r.get(k)) == str(v) for k, v in exp.items())
-        if exact:
-            ok = len(new) == len(expect) and all(match(r, e) for r, e in zip(new, expect))
-        else:
-            ok = all(any(match(r, e) for r in new) for e in expect)
-        shown = [{k: r[k] for k in ("source", "client", "door", "tier", "model", "input_tokens", "output_tokens",
-                                     "estimated")} for r in new]
-        results.append((name, ok, json.dumps(shown)))
+        ok = (len(new) == 2 and new[0]["source"] == "browser loop" and new[0]["input_tokens"] == "900"
+              and new[0]["output_tokens"] == "120" and new[0]["estimated"] == "0"
+              and new[1]["estimated"] == "1" and new[1]["output_tokens"] == "100")
+        results.append(("browser loop steps (usage given / estimated)", ok,
+                        json.dumps([{k: r[k] for k in ("source", "model", "input_tokens", "output_tokens", "estimated")}
+                                    for r in new])))
 
-    check("openai stream (passthrough)",
-          lambda: post("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": msg("hi")}),
-          [{"source": "request", "door": "openai", "model": "test-model", "input_tokens": 101, "output_tokens": 33,
-            "estimated": 0, "client": "test-script/1.0"}])
-    check("openai non-stream (passthrough)",
-          lambda: post("/v1/chat/completions", {"model": "test-model", "messages": msg("hi")}),
-          [{"source": "request", "input_tokens": 11, "output_tokens": 7, "estimated": 0}])
-    check("anthropic stream (Claude Code UA)",
-          lambda: post("/v1/messages", {"model": "local-fast", "stream": True, "max_tokens": 50, "messages": msg("hi")},
-                       ua="claude-cli/2.1.0 (external, cli)"),
-          [{"source": "router internal", "tier": "lfm json"},   # the web decision is a real model call too
-           {"source": "request", "door": "anthropic", "client": "Claude Code", "input_tokens": 202,
-            "output_tokens": 44, "estimated": 0}])
-    check("anthropic non-stream",
-          lambda: post("/v1/messages", {"model": "local-fast", "max_tokens": 50, "messages": msg("hi")}),
-          [{"source": "request", "door": "anthropic", "input_tokens": 21, "output_tokens": 9}])
-    check("translated thinking tier (think, OpenAI door, Open WebUI UA)",
-          lambda: post("/v1/chat/completions", {"model": "think", "stream": True, "messages": msg("hi")},
-                       ua="Python/3.11 aiohttp/3.12.15"),
-          [{"source": "request", "client": "Open WebUI", "tier": "think", "input_tokens": 202, "output_tokens": 44,
-            "estimated": 0}])
-    check("client disconnects mid-stream (partial, estimated)",
-          lambda: (post("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": msg("SLOW")},
-                        disconnect_after=600), time.sleep(1.5)),
-          [{"source": "request", "model": "test-model", "estimated": 1}])
-    check("auto: labeller call counted as router internal, then the answer",
-          lambda: post("/v1/chat/completions", {"model": "auto", "stream": True,
-                                                "messages": msg("what is the capital of france")}),
-          [{"source": "router internal", "client": "router", "model": router.ROUTER_MODEL, "input_tokens": 11,
-            "output_tokens": 7},
-           {"source": "request", "door": "openai", "estimated": 0}], exact=False)
-
-    # the built-in Playwright browser loop talks to LM Studio directly: it records each step itself
-    import northcua_harness
-    before = len(rows())
-    northcua_harness._count_step_tokens("northcua-nano", {"prompt_tokens": 900, "completion_tokens": 120},
-                                        [{"role": "user", "content": "x"}], "think", "answer", {}, time.time())
-    northcua_harness._count_step_tokens("northcua-nano", None, [{"role": "user", "content": "y" * 380}],
-                                        "t" * 190, "a" * 190, {}, time.time())
-    new = rows()[before:]
-    ok = (len(new) == 2 and new[0]["source"] == "browser loop" and new[0]["input_tokens"] == "900"
-          and new[0]["output_tokens"] == "120" and new[0]["estimated"] == "0"
-          and new[1]["estimated"] == "1" and new[1]["output_tokens"] == "100")
-    results.append(("browser loop steps (usage given / estimated)", ok,
-                    json.dumps([{k: r[k] for k in ("source", "model", "input_tokens", "output_tokens", "estimated")}
-                                for r in new])))
-
-    for name, ok, detail in results:
-        print(f"{'PASS' if ok else 'FAIL'}  {name}\n      {detail}")
-    print(f"\nupstream calls seen: {SEEN}")
-    print(f"\n{sum(ok for _, ok, _ in results)}/{len(results)} passed (temp files in {TMP})")
-    print("\n--- report on the test ledger ---")
-    token_ledger.report(7)
+        for name, ok, detail in results:
+            print(f"{'PASS' if ok else 'FAIL'}  {name}\n      {detail}")
+        passed = sum(ok for _, ok, _ in results)
+        all_ok = passed == len(results)
+        print(f"\nupstream calls seen: {SEEN}")
+        print(f"\n{passed}/{len(results)} passed")
+        print("\n--- report on the test ledger ---")
+        token_ledger.report(7)
+        return all_ok
+    finally:
+        for srv in (srv_router, srv_fake):
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    main()
+    all_ok = main()
     sys.stdout.flush()
-    os._exit(0)
+    sys.exit(0 if all_ok else 1)

@@ -5,7 +5,7 @@ presentations:
   1. `search_slide_facts`: pulls fresh live news/facts (Tavily `topic=news` + `time_range`) and verified editorial photo URLs.
   2. `generate_slide_visual`: generates a custom editorial cover/hero illustration via local Qwen-Image-2.1 (ComfyUI).
   3. `inspect_pptx_visually`: converts `.pptx` -> PDF via LibreOffice headless -> PNGs via PyMuPDF, runs programmatic
-     geometry/overlap/font/citation checks, and runs local Gemma 4 Vision QA to critique every slide visually.
+     geometry/overlap/font/citation checks, and runs local Qwen 4 Vision QA to critique every slide visually.
   4. `publish_pptx`: copies the verified `.pptx` + contact-sheet preview PNG to `%USERPROFILE%\\AI\\generated\\decks\\`
      and returns clickable PC + phone (Tailscale `:8443`) download links.
 
@@ -88,7 +88,7 @@ TOOLS = [
         "description": (
             "Render a `.pptx` file to PNG slides via LibreOffice headless + PyMuPDF, run programmatic geometry checks "
             "(blank slides, text-box overlaps, out-of-bounds shapes, tiny fonts, leaked `[1]` citation brackets), and "
-            "optionally run local Gemma 4 Vision QA to critique layout, contrast, whitespace, and visual polish slide by slide. "
+            "optionally run local Qwen 4 Vision QA to critique layout, contrast, whitespace, and visual polish slide by slide. "
             "ALWAYS call this after generating a bespoke `.pptx`, fix every issue reported, and re-check before publishing."
         ),
         "inputSchema": {
@@ -362,7 +362,7 @@ def _encode_png_for_vision(png_path: Path, max_w: int = 960) -> str:
 
 
 def vision_critique_slides(slide_pngs: list[Path]) -> str:
-    """Send rendered slide images to local Gemma 4 12B Vision via router :4000 (`fast` tier) for art-director QA."""
+    """Send rendered slide images to local Qwen 4 Vision QA via router :4000 (`deep` tier) for art-director QA."""
     content = [
         {
             "type": "text",

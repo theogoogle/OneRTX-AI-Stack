@@ -71,8 +71,8 @@ def available():
 def status():
     """(jobs running or queued, VRAM held by ComfyUI in MB). (0, 0) when ComfyUI is not reachable."""
     try:
-        q = json.loads(_get("/queue", timeout=3))
-        stats = json.loads(_get("/system_stats", timeout=3))
+        stats = json.loads(_get("/system_stats", timeout=1.0))
+        q = json.loads(_get("/queue", timeout=1.0))
         dev = (stats.get("devices") or [{}])[0]
         held = (dev.get("torch_vram_total", 0) - dev.get("torch_vram_free", 0)) // 2**20 if dev else 0
         return len(q.get("queue_running", [])) + len(q.get("queue_pending", [])), max(0, held)
@@ -110,8 +110,11 @@ def unload_lmstudio_gpu_models(log=print):
     for m in ps:
         ident = m.get("identifier") or m.get("modelKey")
         if ident and ident not in KEEP_IN_LMSTUDIO:
-            subprocess.run([LMS, "unload", ident], capture_output=True, timeout=120, creationflags=NO_WINDOW)
-            gone.append(ident)
+            try:
+                subprocess.run([LMS, "unload", ident], capture_output=True, timeout=120, creationflags=NO_WINDOW)
+                gone.append(ident)
+            except Exception as e:
+                log(f"images: could not unload {ident}: {e}")
     return gone
 
 

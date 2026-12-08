@@ -12,14 +12,22 @@ call the router's API with it.
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html import escape as html_escape
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import local_guard  # noqa: E402  (refuses foreign hosts / disallowed origins)
 
 GENERATED_DIR = Path.home() / "AI" / "generated"
 FILES_HOST, FILES_PORT = "127.0.0.1", int(os.environ.get("HTML_FILES_PORT", "4001"))
@@ -43,6 +51,9 @@ ERR_IDENT_RE = re.compile(
     r"|reading\s+['\"`]([A-Za-z_$][\w$]*)['\"`])"
 )
 _base = {"url": None, "at": 0.0}
+_base_lock = threading.Lock()
+PUBLIC_BASE_TTL_S = 3600
+STREAM_CHUNK_SIZE = 65536
 
 
 def extract_html(text):
@@ -169,31 +180,75 @@ def save(html):
     day = time.strftime("%Y-%m-%d")
     folder = GENERATED_DIR / day
     folder.mkdir(parents=True, exist_ok=True)
-    name = f"{time.strftime('%H%M%S')}-{_slug(html)}.html"
+    stamp = time.strftime("%H%M%S")
+    base_name = f"{stamp}-{_slug(html)}"
+    for attempt in range(32):
+        suffix = "" if attempt == 0 else f"-{secrets.token_hex(2)}"
+        name = f"{base_name}{suffix}.html"
+        path = folder / name
+        try:
+            with path.open("x", encoding="utf-8") as f:
+                f.write(html)
+            return path, f"{day}/{name}"
+        except FileExistsError:
+            continue
+    name = f"{base_name}-{secrets.token_hex(4)}.html"
     path = folder / name
     path.write_text(html, encoding="utf-8")
     return path, f"{day}/{name}"
 
 
 def public_base():
-    """https://<this PC>.ts.net:8443 when tailscale serves the files port, else the local address (cached 10 min)."""
-    if _base["url"] and time.time() - _base["at"] < 600:
-        return _base["url"]
-    url = f"http://{FILES_HOST}:{FILES_PORT}"
-    exe = shutil.which("tailscale")
+    """https://<this PC>.ts.net:8443 when tailscale serves the files port, else the local address (cached 1 h)."""
+    with _base_lock:
+        if _base["url"] and time.time() - _base["at"] < PUBLIC_BASE_TTL_S:
+            return _base["url"]
+        url = f"http://{FILES_HOST}:{FILES_PORT}"
+        exe = shutil.which("tailscale")
+        try:
+            if exe:
+                st = json.loads(subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=10,
+                                               creationflags=NO_WINDOW).stdout or "{}")
+                dns = ((st.get("Self") or {}).get("DNSName") or "").rstrip(".")
+                serve = subprocess.run([exe, "serve", "status"], capture_output=True, text=True, timeout=10,
+                                       creationflags=NO_WINDOW).stdout
+                if dns and f":{TAILNET_HTTPS_PORT}" in serve and f":{FILES_PORT}" in serve:
+                    url = f"https://{dns}:{TAILNET_HTTPS_PORT}"
+        except Exception:
+            pass
+        _base.update(url=url, at=time.time())
+        return url
+
+
+def _kill_tree_fallback(proc, job=None):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=NO_WINDOW,
+            )
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
     try:
-        if exe:
-            st = json.loads(subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=10,
-                                           creationflags=NO_WINDOW).stdout or "{}")
-            dns = ((st.get("Self") or {}).get("DNSName") or "").rstrip(".")
-            serve = subprocess.run([exe, "serve", "status"], capture_output=True, text=True, timeout=10,
-                                   creationflags=NO_WINDOW).stdout
-            if dns and f":{TAILNET_HTTPS_PORT}" in serve and f":{FILES_PORT}" in serve:
-                url = f"https://{dns}:{TAILNET_HTTPS_PORT}"
+        proc.wait(timeout=3)
     except Exception:
         pass
-    _base.update(url=url, at=time.time())
-    return url
+
+
+def _check_job_helpers():
+    try:
+        import northcua_harness
+        return northcua_harness._attach_kill_on_close_job, northcua_harness._kill_process_tree
+    except Exception:
+        return (lambda _proc: None), _kill_tree_fallback
 
 
 def check(path):
@@ -201,15 +256,37 @@ def check(path):
     node = shutil.which("node")
     if not node or not PLAYWRIGHT.exists() or not CHECK_JS.exists():
         return None
+    attach_job, kill_tree = _check_job_helpers()
+    proc = None
+    job = None
     try:
-        r = subprocess.run([node, str(CHECK_JS), str(PLAYWRIGHT), str(path)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT_S, creationflags=NO_WINDOW)
-        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("{")]
-        return json.loads(lines[-1]) if lines else {"failed": (r.stderr or "no output")[-300:]}
+        proc = subprocess.Popen(
+            [node, str(CHECK_JS), str(PLAYWRIGHT), str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=NO_WINDOW,
+        )
+        job = attach_job(proc)
+        stdout, stderr = proc.communicate(timeout=CHECK_TIMEOUT_S)
+        lines = [ln for ln in (stdout or "").splitlines() if ln.startswith("{")]
+        return json.loads(lines[-1]) if lines else {"failed": (stderr or "no output")[-300:]}
     except subprocess.TimeoutExpired:
         return {"failed": f"the check took more than {CHECK_TIMEOUT_S} s"}
     except Exception as e:
         return {"failed": f"{e.__class__.__name__}: {e}"}
+    finally:
+        if proc is not None or job is not None:
+            kill_tree(proc, job)
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except Exception:
+                    pass
 
 
 def resolve_and_check(answer_text, base_html=None):
@@ -277,7 +354,7 @@ def footer(answer_text, base_html=None):
     return format_footer(path, rel, res, merged_blocks=merged)
 
 
-# ---------------------------------------------------------------- file server (127.0.0.1:4001, GET only)
+# ---------------------------------------------------------------- file server (127.0.0.1:4001, GET/HEAD only)
 SERVED_MEDIA_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -316,29 +393,43 @@ class _Files(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        import local_guard            # same folder; refuses foreign host names (DNS rebinding)
-        reason = local_guard.refuse_reason(self.headers, extra_hostnames=(TAILNET_HOSTNAME,))
+        self._handle(send_body=True)
+
+    def do_HEAD(self):
+        self._handle(send_body=False)
+
+    def _handle(self, send_body=True):
+        # block_cross_site=False: :4001/:8443 serves inline <audio>, <img>, and links opened from PC Open WebUI
+        # (http://127.0.0.1:8282 -> https://<tailnet>:8443), which sends Sec-Fetch-Site: cross-site.
+        reason = local_guard.refuse_reason(
+            self.headers,
+            extra_hostnames=(TAILNET_HOSTNAME,),
+            block_cross_site=False,
+        )
         if reason:
-            return self._send(403, f"Forbidden: {reason}".encode(), "text/plain; charset=utf-8")
+            return self._send(403, f"Forbidden: {reason}".encode(), "text/plain; charset=utf-8", send_body=send_body)
         path_part, _, query = self.path.partition("?")
         rel = unquote(path_part).lstrip("/")
         if rel in ("", "index.html"):
-            host_hdr = (self.headers.get("Host") or "").split(":", 1)[0].strip().lower()
-            if ALLOW_INDEX and host_hdr in ("127.0.0.1", "localhost"):
-                return self._index()
-            self.send_error(404)
-            return
+            host_hdr = local_guard._hostname(self.headers.get("Host"))
+            if ALLOW_INDEX and host_hdr in local_guard.LOCAL_HOSTNAMES:
+                return self._index(send_body=send_body)
+            return self._send(404, b"Not found", "text/plain; charset=utf-8", send_body=send_body)
         try:
+            root = GENERATED_DIR.resolve()
             path = (GENERATED_DIR / rel).resolve()
             ctype = SERVED_MEDIA_TYPES.get(path.suffix.lower())
-            ok = bool(ctype) and path.is_file() and GENERATED_DIR.resolve() in path.parents
+            ok = bool(ctype) and path.is_file() and root in path.parents
         except (OSError, ValueError):
             ok, ctype = False, None
         if not ok:
-            return self._send(404, b"Not found", "text/plain; charset=utf-8")
+            return self._send(404, b"Not found", "text/plain; charset=utf-8", send_body=send_body)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return self._send(404, b"Not found", "text/plain; charset=utf-8", send_body=send_body)
         if path.suffix.lower() == ".html":
-            return self._send(200, path.read_bytes(), ctype)
-        size = path.stat().st_size
+            return self._send_file(200, path, ctype, 0, size, send_body=send_body)
         qs = parse_qs(query, keep_blank_values=True) if query else {}
         media_headers = {"Accept-Ranges": "bytes"}
         if qs.get("download", [""])[0].lower() in ("1", "true", "yes"):
@@ -349,50 +440,83 @@ class _Files(BaseHTTPRequestHandler):
             self.send_response(416)
             self.send_header("Content-Range", f"bytes */{size}")
             self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             return
         if rng is not None:
             start, end = rng
             length = end - start + 1
-            with path.open("rb") as f:
-                f.seek(start)
-                chunk = f.read(length)
-            return self._send(
+            return self._send_file(
                 206,
-                chunk,
+                path,
                 ctype,
+                start,
+                length,
                 extra_headers={
                     **media_headers,
                     "Content-Range": f"bytes {start}-{end}/{size}",
                 },
+                send_body=send_body,
             )
-        self._send(200, path.read_bytes(), ctype, extra_headers=media_headers)
+        self._send_file(200, path, ctype, 0, size, extra_headers=media_headers, send_body=send_body)
 
-    def _index(self):
+    def _index(self, send_body=True):
         files = sorted(GENERATED_DIR.rglob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True)[:200]
         rows = "".join(
-            f'<li><a href="{quote(p.relative_to(GENERATED_DIR).as_posix())}">{p.relative_to(GENERATED_DIR).as_posix()}</a></li>'
+            f'<li><a href="{html_escape(quote(p.relative_to(GENERATED_DIR).as_posix()), quote=True)}">'
+            f'{html_escape(p.relative_to(GENERATED_DIR).as_posix())}</a></li>'
             for p in files
         )
         page = (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
                 f"<title>Generated apps</title><body style='font-family:system-ui;margin:16px'>"
                 f"<h1>Generated apps &amp; podcast audio</h1><ol>{rows or '<li>none yet</li>'}</ol>")
-        self._send(200, page.encode(), "text/html; charset=utf-8")
+        self._send(200, page.encode(), "text/html; charset=utf-8", send_body=send_body)
 
-    def _send(self, status, data, ctype, extra_headers=None):
+    def _send_headers(self, status, length, ctype, extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+
+    def _send(self, status, data, ctype, extra_headers=None, send_body=True):
+        self._send_headers(status, len(data), ctype, extra_headers=extra_headers)
+        if send_body and data:
+            try:
+                self.wfile.write(data)
+            except OSError:
+                pass
+
+    def _send_file(self, status, path, ctype, start, length, extra_headers=None, send_body=True):
+        if not send_body:
+            self._send_headers(status, length, ctype, extra_headers=extra_headers)
+            return
+        try:
+            f = path.open("rb")
+        except OSError:
+            return self._send(404, b"Not found", "text/plain; charset=utf-8", send_body=True)
+        with f:
+            if start:
+                f.seek(start)
+            self._send_headers(status, length, ctype, extra_headers=extra_headers)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(STREAM_CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except OSError:
+                    break
+                remaining -= len(chunk)
 
 
 def start_server():
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
-    srv = ThreadingHTTPServer((FILES_HOST, FILES_PORT), _Files)
+    srv = local_guard.ExclusiveServer((FILES_HOST, FILES_PORT), _Files)
     threading.Thread(target=srv.serve_forever, daemon=True, name="html-files").start()
     return srv

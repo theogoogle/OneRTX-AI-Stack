@@ -56,11 +56,6 @@ def _display_name(agent, model):
     if not name:
         return f'{{agent["id"]}}/{{model["id"]}}'
     mid = str(model.get('id') or '')
-    if agent.get('id') == 'opencode':
-        if 'qwen4' in mid.lower():
-            return '\U0001f9ea Open Code (Qwen 4 Trial)'
-        if 'local-think' in mid.lower():
-            return name
     return name if len(agent.get('models') or []) <= 1 else f'{{name}} ({{mid}})'
 
 '''
@@ -101,15 +96,20 @@ async def _default_terminal_id_for_user(user):
         return None
 
 
-def _router_route_check_sync(messages):
+def _router_route_check_sync(messages, tool_ids=None, features=None):
     import http.client
     import json as _json
     conn = http.client.HTTPConnection('127.0.0.1', 4000, timeout=35)
     try:
+        payload = {{
+            'messages': messages or [],
+            'tool_ids': list(tool_ids or []),
+            'features': features if isinstance(features, dict) else {{}},
+        }}
         conn.request(
             'POST',
             '/route-check',
-            _json.dumps({{'messages': messages or []}}).encode('utf-8'),
+            _json.dumps(payload).encode('utf-8'),
             {{'Content-Type': 'application/json'}},
         )
         resp = conn.getresponse()
@@ -149,6 +149,22 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
     try:
         from open_webui.utils.agents.discovery import get_models as get_agent_models
         from open_webui.utils.auth import decode_token as _decode_token
+        _features = form_data.get('features') if isinstance(form_data.get('features'), dict) else {{}}
+        _raw_tids = form_data.get('tool_ids')
+        _req_tids = [str(t) for t in _raw_tids if t] if isinstance(_raw_tids, (list, tuple, set)) else []
+        _app_state = getattr(getattr(request, 'app', None), 'state', None)
+        _models_map = getattr(_app_state, 'MODELS', None) if _app_state is not None else None
+        _mobj = _models_map.get(model_id) if hasattr(_models_map, 'get') else None
+        _minfo = _mobj.get('info') if isinstance(_mobj, dict) else getattr(_mobj, 'info', None)
+        _mmeta = (_minfo.get('meta') if isinstance(_minfo, dict) else getattr(_minfo, 'meta', None)) or {{}}
+        _raw_mtids = _mmeta.get('toolIds') if isinstance(_mmeta, dict) else getattr(_mmeta, 'toolIds', None)
+        _model_tids = [str(t) for t in _raw_mtids if t] if isinstance(_raw_mtids, (list, tuple, set)) else []
+        _merged_tids = list(dict.fromkeys([*_req_tids, *_model_tids]))
+        if _features.get('image_generation') or any(
+            t in ('advanced_deck', 'family_table') or t.startswith('server:')
+            for t in _merged_tids
+        ):
+            return model_id
         tid = form_data.get('terminal_id')
         want_opencode = False
         resume_model = None
@@ -173,7 +189,12 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
                         return model_id
                 pid = prev_msg.get('parentId')
         if not want_opencode:
-            rc = await _asyncio.to_thread(_router_route_check_sync, form_data.get('messages') or [])
+            rc = await _asyncio.to_thread(
+                _router_route_check_sync,
+                form_data.get('messages') or [],
+                _merged_tids,
+                _features,
+            )
             want_opencode = rc.get('dispatch') == 'opencode'
         if not want_opencode:
             return model_id
@@ -266,56 +287,16 @@ def patch_main(pkg: Path) -> None:
         else:
             print("auto helper: anchor not found, patch skipped")
     else:
-        for old_t in ("HTTPConnection('127.0.0.1', 4000, timeout=4)", "HTTPConnection('127.0.0.1', 4000, timeout=15)"):
-            if old_t in src:
-                src = src.replace(old_t, "HTTPConnection('127.0.0.1', 4000, timeout=35)", 1)
-                changed.append("auto-helper-timeout")
-                break
-        old_chosen = "        ) or (cands[0] if cands else None)\n"
-        new_chosen = (
-            "        ) or next(\n"
-            "            (c for c in cands if 'local-think' in str((c.get('agent') or {}).get('model') or '')),\n"
-            "            None,\n"
-            "        ) or (cands[0] if cands else None)\n"
-        )
-        if old_chosen in src and "'local-think' in str((c.get('agent')" not in src:
-            src = src.replace(old_chosen, new_chosen, 1)
-            changed.append("auto-prefer-local-think")
-        old_resume = (
-            "            if pid:\n"
-            "                prev_msg = await Chats.get_message_by_id_and_message_id(cid, pid)\n"
-            "                tok = ((prev_msg or {}).get('meta') or {}).get('agent')\n"
-            "                dec = _decode_token(tok) if isinstance(tok, str) else None\n"
-            "                if dec and dec.get('purpose') == 'terminal-agent':\n"
-            "                    if dec.get('provider') == 'opencode':\n"
-            "                        want_opencode = True\n"
-            "                        tid = dec.get('terminal_id') or tid\n"
-            "                        resume_model = dec.get('model')\n"
-            "                    else:\n"
-            "                        return model_id\n"
-        )
-        new_resume = (
-            "            for _ in range(3):\n"
-            "                if not pid:\n"
-            "                    break\n"
-            "                prev_msg = await Chats.get_message_by_id_and_message_id(cid, pid)\n"
-            "                if not prev_msg:\n"
-            "                    break\n"
-            "                tok = ((prev_msg or {}).get('meta') or {}).get('agent')\n"
-            "                dec = _decode_token(tok) if isinstance(tok, str) else None\n"
-            "                if dec and (dec.get('typ') == 'agent_session' or dec.get('purpose') == 'terminal-agent'):\n"
-            "                    if dec.get('provider') == 'opencode':\n"
-            "                        want_opencode = True\n"
-            "                        tid = dec.get('terminal_id') or tid\n"
-            "                        resume_model = dec.get('model')\n"
-            "                        break\n"
-            "                    else:\n"
-            "                        return model_id\n"
-            "                pid = prev_msg.get('parentId')\n"
-        )
-        if old_resume in src:
-            src = src.replace(old_resume, new_resume, 1)
-            changed.append("auto-resume-agent-session-typ")
+        _ah_start = src.find("\n" + AUTO_HELPER_MARKER)
+        if _ah_start == -1:
+            _ah_start = src.find(AUTO_HELPER_MARKER)
+        _ah_end = src.find(AUTO_HELPER_ANCHOR, _ah_start) if _ah_start != -1 else -1
+        if _ah_start != -1 and _ah_end != -1:
+            _cur_block = src[_ah_start:_ah_end]
+            _new_block = AUTO_HELPER_BLOCK if src[_ah_start] == "\n" else AUTO_HELPER_BLOCK.lstrip("\n")
+            if _cur_block != _new_block:
+                src = src[:_ah_start] + _new_block + src[_ah_end:]
+                changed.append("auto-helper-updated")
 
     if MODELS_TID_MARKER not in src and AUTO_HELPER_MARKER in src:
         if src.count(MODELS_TID_TARGET) == 1:
@@ -348,46 +329,34 @@ def patch_discovery(pkg: Path) -> None:
     nl = "\r\n" if "\r\n" in raw else "\n"
     src = raw.replace("\r\n", "\n")
 
-    old_descs = (
-        "'Autonomous coding agent: edits files in AI\\projects, runs commands & 3D scene tool (Qwen 3.8 27B, 64K)'",
-        repr("Autonomous coding agent: edits files in AI\\projects, runs commands & 3D scene tool (Qwen 3.8 27B + Pro 256K overflow, 8K think cap)"),
-    )
-    new_desc = repr(DESC_LINE)
-
+    anchor = "\nasync def get_models("
     if MARKER in src:
         updated = False
-        for old_desc in old_descs:
-            if old_desc in src and old_desc != new_desc:
-                src = src.replace(old_desc, new_desc)
+        _start = src.find("\n" + MARKER)
+        if _start == -1:
+            _start = src.find(MARKER)
+        _end = src.find(anchor, _start) if _start != -1 else -1
+        if _start != -1 and _end != -1:
+            _cur_helper = src[_start:_end]
+            _new_helper = HELPER if src[_start] == "\n" else HELPER.lstrip("\n")
+            if _cur_helper != _new_helper:
+                src = src[:_start] + _new_helper + src[_end:]
                 updated = True
         if META_TARGET in src and "'description': AGENT_DESCRIPTIONS" not in src:
             src = src.replace(META_TARGET, META_REPLACEMENT, 1)
             updated = True
-        old_disp = "    return name if len(agent.get('models') or []) <= 1 else f'{name} ({model[\"id\"]})'"
-        new_disp = (
-            "    mid = str(model.get('id') or '')\n"
-            "    if agent.get('id') == 'opencode':\n"
-            "        if 'qwen4' in mid.lower():\n"
-            "            return '\U0001f9ea Open Code (Qwen 4 Trial)'\n"
-            "        if 'local-think' in mid.lower():\n"
-            "            return name\n"
-            "    return name if len(agent.get('models') or []) <= 1 else f'{name} ({mid})'"
-        )
-        if old_disp in src and "Open Code (Qwen 4 Trial)" not in src:
-            src = src.replace(old_disp, new_disp, 1)
-            updated = True
         if updated:
             path.write_text(src.replace("\n", nl), encoding="utf-8")
-            print("discovery.py: updated descriptions")
+            print("discovery.py: updated helper")
         else:
             print("discovery.py: already patched")
         return
 
-    if TARGET not in src or "\nasync def get_models(" not in src:
+    if TARGET not in src or anchor not in src:
         print("discovery.py: Open WebUI code changed, patch skipped")
         return
 
-    src = src.replace(TARGET, REPLACEMENT, 1).replace("\nasync def get_models(", HELPER + "\nasync def get_models(", 1)
+    src = src.replace(TARGET, REPLACEMENT, 1).replace(anchor, HELPER + anchor, 1)
     if META_TARGET in src:
         src = src.replace(META_TARGET, META_REPLACEMENT, 1)
     path.write_text(src.replace("\n", nl), encoding="utf-8")
@@ -783,8 +752,8 @@ def _render_smart_label_replacement(m) -> str:
         f'{g["eff"]}(()=>({g["get"]}({g["mvar"]}),{g["i18n"]}(),{g["get"]}({g["msg"]})),()=>{{'
         f'const _m={g["get"]}({g["msg"]}),'
         f'_auto=_m.model==="auto"||_m.model==="local-auto",'
-        f'_simple={{fast:"Gemma 4",code:"Qwen 3.8",think:"Qwen 3.8",'
-        f'deep:"Qwen 3.6",pro:"Qwen 3.6","3d":"Qwen 3.5 3D Coder","3d-coder":"Qwen 3.5 3D Coder",'
+        f'_simple={{fast:"Gemma 4",code:"Qwen 4",think:"Qwen 4",'
+        f'deep:"Qwen 4",pro:"Qwen 4",qwen4:"Qwen 4","warm-qwen4":"Qwen 4","3d":"Qwen 3.5 3D Coder","3d-coder":"Qwen 3.5 3D Coder",'
         f'voice:"Qwen 3 TTS",podcast:"Qwen 3 TTS",flash:"Qwen 3.5 4B",screen:"NorthCUA"}};'
         f'if(_auto&&_m.selectedModelId){{'
         f'const _sid=_m.selectedModelId,_lbl=_simple[_sid]||_sid;'
@@ -888,6 +857,19 @@ def patch_smart_model_badge(pkg: Path) -> None:
     if not chunks_dir.is_dir():
         return
     lbl_rx = _re.compile(SMART_LABEL_RE_PATTERN)
+    v2_rx = _re.compile(
+        _re.escape(SMART_LABEL_MARKER)
+        + rf'(?P<eff>{_ID})\(\(\)=>\((?P<models>{_ID})\(\),(?P<get>{_ID})\((?P<msg>{_ID})\)\),'
+        + rf'\(\)=>{{const _m=(?P=get)\((?P=msg)\),_auto=_m\.model==="auto"\|\|_m\.model==="local-auto",'
+        + rf'_tid=_auto&&_m\.selectedModelId\?_m\.selectedModelId:_m\.model;'
+        + rf'(?P<set>{_ID})\((?P<mvar>{_ID}),(?P=models)\(\)\.find\((?P<it>{_ID})=>(?P=it)\.id===_tid\)\|\|'
+        + rf'(?P=models)\(\)\.find\((?P=it)=>(?P=it)\.id===_m\.model\)\)}}\),'
+        + rf'(?P=eff)\(\(\)=>\((?P=get)\((?P=mvar)\),(?P<i18n>{_ID})\(\),(?P=get)\((?P=msg)\)\),'
+        + rf'\(\)=>{{.*?'
+        + rf'(?P=set)\((?P<nvar>{_ID}),(?P=get)\((?P=mvar)\)\?(?P<loc>{_ID})\((?P=get)\((?P=mvar)\),(?P=i18n)\(\)\.language\):_m\.modelName\|\|_m\.model\)}}\)'
+        + _re.escape(SMART_LABEL_END),
+        _re.S,
+    )
     arena_rx = _re.compile(SMART_ARENA_RE_PATTERN)
     lbl_done = False
     arena_done = False
@@ -899,7 +881,20 @@ def patch_smart_model_badge(pkg: Path) -> None:
         changed = False
         if SMART_LABEL_MARKER in src:
             lbl_done = True
-            _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
+            _start = src.find(SMART_LABEL_MARKER)
+            _end_idx = src.find(SMART_LABEL_END, _start)
+            if _end_idx != -1:
+                _end = _end_idx + len(SMART_LABEL_END)
+                _existing = src[_start:_end]
+                _vm = v2_rx.fullmatch(_existing)
+                if _vm:
+                    _rendered = _render_smart_label_replacement(_vm)
+                    if _rendered != _existing:
+                        src = src[:_start] + _rendered + src[_end:]
+                        changed = True
+                        print(f"{chunk.name}: updated v2 (💡 Smart (<Model>) badge)")
+            if not changed:
+                _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
         elif SMART_LABEL_V1_MARKER in src and not lbl_done:
             v1_rx = _re.compile(
                 _re.escape(SMART_LABEL_V1_MARKER)
@@ -928,7 +923,8 @@ def patch_smart_model_badge(pkg: Path) -> None:
 
         if SMART_ARENA_MARKER in src:
             arena_done = True
-            _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
+            if not changed:
+                _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
         elif not arena_done:
             ams = list(arena_rx.finditer(src))
             if len(ams) == 1:

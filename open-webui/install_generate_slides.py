@@ -1,7 +1,7 @@
 """Idempotent installer/updater for both PowerPoint tools in Open WebUI:
   1. `Simple Deck`   (id: `generate_slides`) — fast (~1-2 min) native PPTX via JSON layouts, template inspect, quick edits.
   2. `Advanced Deck` (id: `advanced_deck`)   — bespoke (~2.5-3.5 min) python-pptx + 300-DPI matplotlib charts +
-                                                LibreOffice render + Gemma 4 Vision QA + automatic visual polish pass.
+                                                LibreOffice render + Qwen 4 Vision QA + automatic visual polish pass.
 
 Registers tools in `data/webui.db` using Open WebUI's own spec parser, strips any `requirements:` frontmatter
 line (after verifying required libs are installed so cold loads never spawn `pip`), keeps all tools strictly
@@ -49,7 +49,7 @@ TOOLS_CONFIG = [
         "id": "advanced_deck",
         "name": "Advanced Deck",
         "file": HERE / "tools" / "advanced_deck.py",
-        "fallback_desc": "Bespoke agency-grade PowerPoint (.pptx) studio (~3 min): live news search, custom python-pptx + 300-DPI matplotlib charts, LibreOffice PNG rendering, Gemma 4 Vision QA + automatic visual polish pass, inline preview & downloadable file.",
+        "fallback_desc": "Bespoke agency-grade PowerPoint (.pptx) studio (~3 min): live news search, custom python-pptx + 300-DPI matplotlib charts, LibreOffice PNG rendering, Qwen 4 Vision QA + automatic visual polish pass, inline preview & downloadable file.",
         "attach_models": (),
         "valves_overrides": {
             "enable_vision_qa": True,
@@ -64,7 +64,7 @@ TOOLS_CONFIG = [
         "id": "family_table",
         "name": "The Family Table",
         "file": HERE / "tools" / "family_table.py",
-        "fallback_desc": "100% local daily family broadsheet PDF generator (Met Office + Google Calendar/Gmail/Sheets OAuth + Tavily research + Pro + Gemma 4 Vision QA + Gmail draft).",
+        "fallback_desc": "100% local daily family broadsheet PDF generator (Met Office + Google Calendar/Gmail/Sheets OAuth + Tavily research + Pro + Qwen 4 Vision QA + Gmail draft).",
         "attach_models": (),
         "valves_overrides": {
             "enable_vision_qa": True,

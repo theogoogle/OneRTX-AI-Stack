@@ -56,6 +56,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -132,6 +133,8 @@ MODEL_LABELS = {
     "qwen3.5-4b-3d-coder": "\U0001f9ca 3D Scene Generator",
     "qwen3.8-27b-gsq-rco": "Qwen 3.8 27B (IQ3_S)",
     "northcua-nano": "Northcua Nano 9B",
+    "qwen-image-2.1": "Qwen-Image-2.1 (ComfyUI)",
+    "voice-tts": "Story Voice (TTS)",
 }
 
 THINK_BUDGET = 16384           # Flagship Qwen 4 35B-A3B (~37 tok/s): stops early on simple prompts, full 16K headroom on complex work
@@ -179,8 +182,8 @@ STREAM_IDLE_S = 240             # watchdog (capped-thinking path): no output for
                                 # LM Studio itself gives up after 300 s; this ends it first with a clear message
 TRANSLATED_ANSWER_TOKENS = 32768
 BACKGROUND_LFM_MAX_TOKENS = 12000  # housekeeping prompts up to this size go to LFM3 (16K context)
-RETRY_WAIT_S = 3                   # LM Studio failing before the first byte (e.g. a model mid-swap): retry once   # answer room after thinking on that path (was 4096: long code was cut off)
-MODEL_STATE_TTL_S = 3
+RETRY_WAIT_S = 3                   # LM Studio failing before the first byte (e.g. a model mid-swap): retry once
+MODEL_STATE_TTL_S = 15
 
 LOG_FILE = Path(__file__).with_name("router.log")
 LOG_MAX_BYTES = 2_000_000
@@ -337,6 +340,19 @@ AUTO_POWER_TOOL_NAMES = (
     | SMART_VISUALS_TOOLS
     | FINANCE_TOOLS
 )
+_INTERNAL_BUDGETS = {
+    "_internal_repair": (HTML_REPAIR_THINK_BUDGET, "auto-repair"),
+    "_internal_advanced_deck": (ADVANCED_DECK_THINK_BUDGET, "advanced deck"),
+    "_internal_vision_qa": (VISION_QA_THINK_BUDGET, "vision qa"),
+    "_internal_family_table": (FAMILY_TABLE_THINK_BUDGET, "family table"),
+    "_internal_deep_research": (DEEP_RESEARCH_THINK_BUDGET, "deep research"),
+    "_internal_smart_visuals": (SMART_VISUALS_THINK_BUDGET, "smart visuals"),
+}
+_INTERNAL_FLAGS = frozenset(_INTERNAL_BUDGETS) | {"_internal_scene3d"}
+
+
+def is_internal_call(body):
+    return isinstance(body, dict) and any(body.get(k) for k in _INTERNAL_FLAGS)
 BESPOKE_SLIDES_RE = re.compile(
     r"\b(bespoke|agency[\s-]*(?:grade|quality|level)|visual\s*qa|visual\s*check|libreoffice|"
     r"custom\s+(?:python[\s-]*pptx|charts?|visuals?|artwork)|with\s+matplotlib|"
@@ -497,6 +513,20 @@ IMAGE_EDIT_FOLLOWUP_RE = re.compile(
     r"transforme(r|z)?|rends?|rendre|garde(r|z)?|habille(r|z)?)\b",
     re.I,
 )
+_OCR_EXTRACT_RE = re.compile(
+    r"\b(?:markdown|json|csv|yaml|xml|tsv|table|tables|text|plaintext|summary|bullet|bullets|"
+    r"list|transcript|transcribe|ocr|tableau|texte|résumé|liste)\b",
+    re.I,
+)
+_IMAGE_CONVERT_VERBS_RE = re.compile(
+    r"\b(?:convert|turn|make|transform|transforme(?:r|z)?|rends?|rendre)\b",
+    re.I,
+)
+_IMAGE_EDIT_NOUN_RE = re.compile(
+    r"\b(?:images?|photos?|photographs?|pictures?|portraits?|illustrations?|drawings?|paintings?|"
+    r"backgrounds?|styles?|colou?rs?|sky|sunglasses|lighting|fond|ciel|couleurs?|visuels?)\b",
+    re.I,
+)
 PURE_IMAGE_QUESTION_RE = re.compile(
     r"^\s*(what|why|who|where|when|which|how\s+(?:many|much|old|long|big|far|does|do|is|are)|is|are|does|do|"
     r"describe|explain|summarize|summarise|read|extract|transcribe|analyze|analyse|calculate|compute|count|"
@@ -517,7 +547,20 @@ IMAGE_GEN_REQUEST_RE = re.compile(
     r"portraits?|artworks?|wallpapers?|posters?|cartoons?|anime|avatars?|thumbnails?|renders?|"
     r"dessins?|peintures?|visuels?)\b"
     r"|^\s*(an?\s+|the\s+|une?\s+|la\s+|le\s+)?(image|picture|photo|photograph|illustration|drawing|painting|"
-    r"portrait|wallpaper|dessin|peinture)\s+(of|showing|depicting|with|de|d['\u2019])\b)",
+    r"portrait|wallpaper|dessin|peinture)\s+(of|showing|depicting|with|de|d['\u2019])\b"
+    r"|^\s*(?:(?:please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|"
+    r"s['\u2019]il\s+(?:te|vous)\s+pla[îi]t|peux[- ]tu|pourrais[- ]tu|pouvez[- ]vous|tu\s+peux)[\s,]+(?:me\s+)?)?"
+    r"(?:draw|paint|sketch|dessine(?:r|z|-moi)?|peins(?:-moi)?|peindre|esquisse(?:r|z|-moi)?)\b"
+    r"(?:\s+(?:me|us))?\s+"
+    r"(?!(?:up|out|on|upon|from|in|into|back|down|near|away|off|over|to|how|why|what|when|where|whether|if|comment|pourquoi)\b)"
+    r"(?!(?:(?:an?|the|my|your|our|some|any|deep|quick|brief|rough|broad|high[- ]level|un|une|des|les?|la|l['\u2019])\s+){0,3}"
+    r"(?:conclusions?|comparisons?|distinctions?|parallels?|lines?|blanks?|attention|breath|inspiration|"
+    r"lessons?|insights?|inferences?|plans?|outlines?|roadmaps?|architectures?|strateg(?:y|ies)|proposals?|"
+    r"summaries?|summary|schemas?|models?|concepts?|ideas?|thoughts?|budget|timelines?|schedules?|agendas?|"
+    r"flow ?charts?|mind ?maps?|infographics?|wireframes?|mockups?|uml|erds?|"
+    r"lots?|straws?|cards?|blood|interest|curtains?|blinds?|"
+    r"parall[èe]les?|comparaisons?|lignes?|limites?|strat[ée]gies?|infographies?|cartes?\s+mentales?|frises?\s+chronologiques?)\b)"
+    r"\w+)",
     re.I,
 )
 IMAGE_GEN_CODE_EXCLUDE_RE = re.compile(
@@ -594,48 +637,32 @@ TIERS = ("fast", "code", "think", "deep", "qwen4", "3d", "screen", "flash")
 
 # ---------------------------------------------------------------- state
 _lock = threading.Lock()
+_log_lock = threading.Lock()
 _conversation_tier = OrderedDict()
 _recent = deque(maxlen=50)
 _started = time.time()
 _model_state = {"at": 0.0, "models": {}}
-# One GPU, three users: LM Studio (chat), ComfyUI (images), and Voice TTS (podcast). Any user waits for
-# in-flight work, frees the previous GPU user's VRAM, and runs cleanly on the 12 GB card.
+HEALTH_AVAIL_TTL_S = 5.0
+_health_avail_cache = {"at": 0.0, "comfy": False, "voice": False}
+# One GPU, three users: LM Studio (chat), ComfyUI (images), and Voice TTS (podcast). Single Condition `_gpu` +
+# `_gpu_state["transitioning"]` guarantees deadlock-free exclusive handoffs and re-entrant same-model concurrency.
 _gpu = threading.Condition()
-_gpu_state = {"llm_inflight": 0, "image_busy": False, "comfy_dirty": False, "voice_busy": False, "voice_dirty": False}
+_gpu_state = {
+    "llm_inflight": 0,
+    "image_busy": False,
+    "comfy_dirty": False,
+    "voice_busy": False,
+    "voice_dirty": False,
+    "transitioning": False,
+}
 IMAGE_WAIT_S = 1800
-
-
-COMFY_HOLD_MB = 600     # ComfyUI holding more VRAM than this (images made via its own page too) gets freed
-
-
-def llm_enter():
-    with _gpu:
-        _gpu.wait_for(lambda: not _gpu_state["image_busy"] and not _gpu_state["voice_busy"], timeout=IMAGE_WAIT_S)
-        _gpu_state["llm_inflight"] += 1
-    # ComfyUI can also be used directly (its own page on :8188), so check it, not only our own flag
-    jobs, held = comfy_images.status()
-    if _gpu_state["comfy_dirty"] or held > COMFY_HOLD_MB:
-        waited = 0
-        while jobs and waited < IMAGE_WAIT_S:      # an image in progress: let it finish, then take the GPU
-            time.sleep(2)
-            waited += 2
-            jobs, held = comfy_images.status()
-        ok = comfy_images.free()
-        _gpu_state["comfy_dirty"] = False
-        log(f"images: ComfyUI released {held} MB of VRAM for LM Studio after waiting {waited}s "
-            f"({'ok' if ok else 'ComfyUI not reachable'})")
-    eng, v_held = voice_tts.status()
-    if _gpu_state["voice_dirty"] or v_held:
-        ok = voice_tts.unload()
-        _gpu_state["voice_dirty"] = False
-        log(f"voice: unloaded {eng or 'worker'} VRAM for LM Studio ({'ok' if ok else 'voice-tts not reachable'})")
-
-
-_model_inflight = {}          # GPU model -> requests in flight (LFM3 runs on the CPU and is not counted)
 SWAP_WAIT_S = 1800
-
-
-_cpu_inflight = {}            # CPU model -> requests in flight (no waiting; the keeper never reloads one in use)
+COMFY_HOLD_MB = 600     # ComfyUI holding more VRAM than this (images made via its own page too) gets freed
+SIDECAR_PROBE_TTL_S = 8.0
+_sidecar_probe_cache = {"comfy_at": 0.0, "voice_at": 0.0}
+_model_inflight = {}          # GPU model -> requests in flight (CPU models are never counted here)
+_cpu_inflight = 0             # total CPU model requests in flight (exposed as cpu_inflight in /health)
+_cpu_model_inflight = {}      # CPU model -> requests in flight (the keeper never reloads one in use)
 # CPU models kept loaded at all times, as manual loads (no TTL: never auto-evicted). 2026-11-07 23:28: an image
 # unloaded Flash, LM Studio then JIT-loaded it (with a TTL) and evicted it again when the 3D coder loaded.
 # identifier -> (lms model key, context, expected file). `lms load` takes keys, not paths; the key "qwen3.5-4b" also
@@ -644,6 +671,23 @@ CPU_LOAD = {ROUTER_MODEL: ("lfm3-1.7b", 16384, "lmstudio-community/LFM3-1.7B-GGU
             FLASH_MODEL: ("qwen3.5-4b", 32768, "unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")}
 KEEPER_EVERY_S = 60
 _keeper_lock = threading.Lock()
+
+
+def _invalidate_model_state():
+    with _lock:
+        _model_state["at"] = 0.0
+
+
+def _cached_sidecar_available():
+    now = time.time()
+    with _lock:
+        if now - _health_avail_cache["at"] < HEALTH_AVAIL_TTL_S:
+            return _health_avail_cache["comfy"], _health_avail_cache["voice"]
+    comfy_ok = comfy_images.available()
+    voice_ok = voice_tts.available()
+    with _lock:
+        _health_avail_cache.update(at=time.time(), comfy=comfy_ok, voice=voice_ok)
+    return comfy_ok, voice_ok
 
 
 def ensure_cpu_models(why):
@@ -661,7 +705,7 @@ def ensure_cpu_models(why):
             if m and not m.get("ttlMs"):
                 continue                                # loaded manually: fine
             with _gpu:
-                busy = _cpu_inflight.get(ident, 0)
+                busy = _cpu_model_inflight.get(ident, 0)
             if m and (busy or m.get("status") != "idle"):
                 continue                                # a JIT copy in use: replace it later
             if m:
@@ -680,8 +724,7 @@ def ensure_cpu_models(why):
                                    creationflags=0x08000000)
                     result = f"FAILED: key {key} loaded {got}, expected {path}; unloaded it"
             log(f"keeper ({why}): {'replaced the JIT copy of' if m else 'reloaded'} {ident} on the CPU ({result})")
-            with _lock:
-                _model_state["at"] = 0.0                # model list changed
+            _invalidate_model_state()
 
 
 def _keeper_loop():
@@ -693,107 +736,245 @@ def _keeper_loop():
             log(f"keeper failed: {e.__class__.__name__}: {e}")
 
 
-def model_enter(model):
-    """Wait until no request is running on a different GPU model: loading this one would make LM Studio
-    unload that model under a running request ("Model does not exist", 2026-11-07 15:40)."""
-    if model in CPU_MODELS:
-        with _gpu:
-            _cpu_inflight[model] = _cpu_inflight.get(model, 0) + 1
-        return 0
-    t = time.time()
-    with _gpu:
-        _gpu.wait_for(lambda: not any(n for m, n in _model_inflight.items() if m != model), timeout=SWAP_WAIT_S)
-        _model_inflight[model] = _model_inflight.get(model, 0) + 1
-    return round(time.time() - t, 1)
-
-
 def gpu_busy_with(model):
-    """The GPU model other requests are running on when `model` would have to wait for them, else None."""
+    """The GPU consumer other requests are running on when `model` would have to wait for them, else None."""
     if model in CPU_MODELS:
         return None
     with _gpu:
+        if _gpu_state["image_busy"]:
+            return "qwen-image-2.1"
+        if _gpu_state["voice_busy"]:
+            return "voice-tts"
         return next((m for m, n in _model_inflight.items() if n and m != model), None)
 
 
-def model_exit(model):
-    if model in CPU_MODELS:
+def _drain_sidecars_for_llm(comfy_dirty, voice_dirty):
+    """Free ComfyUI/Voice VRAM before an LLM takes the GPU, caching idle non-dirty probes for SIDECAR_PROBE_TTL_S."""
+    now = time.time()
+    with _gpu:
+        need_comfy = comfy_dirty or (now - _sidecar_probe_cache["comfy_at"] >= SIDECAR_PROBE_TTL_S)
+        need_voice = voice_dirty or (now - _sidecar_probe_cache["voice_at"] >= SIDECAR_PROBE_TTL_S)
+    if need_comfy:
+        # ComfyUI can also be used directly (its own page on :8188), so check it whenever dirty or cache stale
+        jobs, held = comfy_images.status()
+        if comfy_dirty or held > COMFY_HOLD_MB:
+            waited = 0
+            while jobs and waited < IMAGE_WAIT_S:      # an image in progress: let it finish, then take the GPU
+                time.sleep(2)
+                waited += 2
+                jobs, held = comfy_images.status()
+            ok = comfy_images.free()
+            log(f"images: ComfyUI released {held} MB of VRAM for LM Studio after waiting {waited}s "
+                f"({'ok' if ok else 'ComfyUI not reachable'})")
+            with _gpu:
+                _sidecar_probe_cache["comfy_at"] = time.time()
+        elif jobs == 0:
+            with _gpu:
+                _sidecar_probe_cache["comfy_at"] = time.time()
+    if need_voice:
+        eng, v_held = voice_tts.status()
+        if voice_dirty or v_held:
+            ok = voice_tts.unload()
+            log(f"voice: unloaded {eng or 'worker'} VRAM for LM Studio ({'ok' if ok else 'voice-tts not reachable'})")
         with _gpu:
-            _cpu_inflight[model] = max(0, _cpu_inflight.get(model, 0) - 1)
-        return
+            _sidecar_probe_cache["voice_at"] = time.time()
+
+
+@contextmanager
+def gpu_llm_slot(model, timeout=SWAP_WAIT_S):
+    """Acquire an atomic GPU slot for `model` (re-entrant/concurrent for same model; waits for other GPU users)."""
+    t0 = time.time()
     with _gpu:
-        _model_inflight[model] = max(0, _model_inflight.get(model, 0) - 1)
-        _gpu.notify_all()
+        ok = _gpu.wait_for(
+            lambda: (
+                not _gpu_state["transitioning"]
+                and not _gpu_state["image_busy"]
+                and not _gpu_state["voice_busy"]
+                and not any(n for m, n in _model_inflight.items() if m != model)
+            ),
+            timeout=timeout,
+        )
+        if not ok:
+            raise TimeoutError("GPU busy timeout")
+        need_handoff = _gpu_state["llm_inflight"] == 0
+        if need_handoff:
+            _gpu_state["transitioning"] = True
+        comfy_dirty = _gpu_state["comfy_dirty"]
+        voice_dirty = _gpu_state["voice_dirty"]
+        _gpu_state["llm_inflight"] += 1
+        _model_inflight[model] = _model_inflight.get(model, 0) + 1
+    try:
+        if need_handoff:
+            _drain_sidecars_for_llm(comfy_dirty, voice_dirty)
+            with _gpu:
+                _gpu_state["comfy_dirty"] = False
+                _gpu_state["voice_dirty"] = False
+                _gpu_state["transitioning"] = False
+                _gpu.notify_all()
+    except BaseException:
+        with _gpu:
+            rem = _model_inflight.get(model, 0) - 1
+            if rem > 0:
+                _model_inflight[model] = rem
+            else:
+                _model_inflight.pop(model, None)
+            _gpu_state["llm_inflight"] = max(0, _gpu_state["llm_inflight"] - 1)
+            if need_handoff:
+                _gpu_state["transitioning"] = False
+            _gpu.notify_all()
+        raise
+    waited = round(time.time() - t0, 1)
+    try:
+        yield waited
+    finally:
+        with _gpu:
+            rem = _model_inflight.get(model, 0) - 1
+            if rem > 0:
+                _model_inflight[model] = rem
+            else:
+                _model_inflight.pop(model, None)
+            _gpu_state["llm_inflight"] = max(0, _gpu_state["llm_inflight"] - 1)
+            _gpu.notify_all()
 
 
-def llm_exit():
+@contextmanager
+def cpu_slot(model=None):
+    """Track a CPU-only request without ever blocking on the GPU or touching ComfyUI/Voice VRAM."""
+    global _cpu_inflight
     with _gpu:
-        _gpu_state["llm_inflight"] -= 1
-        _gpu.notify_all()
+        _cpu_inflight += 1
+        if model:
+            _cpu_model_inflight[model] = _cpu_model_inflight.get(model, 0) + 1
+    try:
+        yield
+    finally:
+        with _gpu:
+            _cpu_inflight = max(0, _cpu_inflight - 1)
+            if model:
+                rem = _cpu_model_inflight.get(model, 0) - 1
+                if rem > 0:
+                    _cpu_model_inflight[model] = rem
+                else:
+                    _cpu_model_inflight.pop(model, None)
 
 
-def image_enter():
+@contextmanager
+def image_slot(timeout=IMAGE_WAIT_S):
+    """Acquire exclusive GPU access for ComfyUI image generation/editing."""
     with _gpu:
-        _gpu.wait_for(lambda: not _gpu_state["image_busy"] and not _gpu_state["voice_busy"] and _gpu_state["llm_inflight"] == 0,
-                      timeout=IMAGE_WAIT_S)
+        ok = _gpu.wait_for(
+            lambda: (
+                not _gpu_state["transitioning"]
+                and not _gpu_state["image_busy"]
+                and not _gpu_state["voice_busy"]
+                and _gpu_state["llm_inflight"] == 0
+            ),
+            timeout=timeout,
+        )
+        if not ok:
+            raise TimeoutError("GPU busy timeout waiting for image generation")
+        _gpu_state["transitioning"] = True
         _gpu_state["image_busy"] = True
-    eng, v_held = voice_tts.status()
-    if _gpu_state["voice_dirty"] or v_held:
-        voice_tts.unload()
-        _gpu_state["voice_dirty"] = False
-        log(f"voice: unloaded {eng or 'worker'} VRAM for ComfyUI")
-    free_mb = comfy_images.vram_free_mb()
-    if 0 <= free_mb < comfy_images.IMAGE_VRAM_MB:
-        gone = comfy_images.unload_lmstudio_gpu_models(log)
-        with _lock:
-            _model_state["at"] = 0.0     # model list changed
-        # CPU models are kept by unload_lmstudio_gpu_models; check anyway, in the background (CPU only, no VRAM)
-        threading.Thread(target=ensure_cpu_models, args=("after image unload",), daemon=True).start()
-        return f"unloaded {', '.join(gone) or 'nothing'} (only {free_mb} MB VRAM free)"
-    return f"{free_mb} MB VRAM free, nothing unloaded"
+        voice_dirty = _gpu_state["voice_dirty"]
+    try:
+        eng, v_held = voice_tts.status()
+        if voice_dirty or v_held:
+            voice_tts.unload()
+            with _gpu:
+                _gpu_state["voice_dirty"] = False
+                _sidecar_probe_cache["voice_at"] = time.time()
+            log(f"voice: unloaded {eng or 'worker'} VRAM for ComfyUI")
+        free_mb = comfy_images.vram_free_mb()
+        if 0 <= free_mb < comfy_images.IMAGE_VRAM_MB:
+            gone = comfy_images.unload_lmstudio_gpu_models(log)
+            _invalidate_model_state()
+            # CPU models are kept by unload_lmstudio_gpu_models; check anyway, in the background (CPU only, no VRAM)
+            threading.Thread(target=ensure_cpu_models, args=("after image unload",), daemon=True).start()
+            gpu_note = f"unloaded {', '.join(gone) or 'nothing'} (only {free_mb} MB VRAM free)"
+        else:
+            gpu_note = f"{free_mb} MB VRAM free, nothing unloaded"
+        with _gpu:
+            _gpu_state["transitioning"] = False
+            _gpu.notify_all()
+    except BaseException:
+        with _gpu:
+            _gpu_state["image_busy"] = False
+            _gpu_state["transitioning"] = False
+            _gpu.notify_all()
+        raise
+    try:
+        yield gpu_note
+    finally:
+        with _gpu:
+            _gpu_state["image_busy"] = False
+            _gpu_state["comfy_dirty"] = True
+            _gpu_state["transitioning"] = False
+            _sidecar_probe_cache["comfy_at"] = 0.0
+            _gpu.notify_all()
 
 
-def image_exit():
+@contextmanager
+def voice_slot(timeout=IMAGE_WAIT_S):
+    """Acquire exclusive GPU access for Podcast Voice Studio / TTS."""
     with _gpu:
-        _gpu_state["image_busy"] = False
-        _gpu_state["comfy_dirty"] = True
-        _gpu.notify_all()
-
-
-def voice_enter():
-    with _gpu:
-        _gpu.wait_for(lambda: not _gpu_state["image_busy"] and not _gpu_state["voice_busy"] and _gpu_state["llm_inflight"] == 0,
-                      timeout=IMAGE_WAIT_S)
+        ok = _gpu.wait_for(
+            lambda: (
+                not _gpu_state["transitioning"]
+                and not _gpu_state["image_busy"]
+                and not _gpu_state["voice_busy"]
+                and _gpu_state["llm_inflight"] == 0
+            ),
+            timeout=timeout,
+        )
+        if not ok:
+            raise TimeoutError("GPU busy timeout waiting for voice TTS")
+        _gpu_state["transitioning"] = True
         _gpu_state["voice_busy"] = True
-    jobs, held = comfy_images.status()
-    if _gpu_state["comfy_dirty"] or held > COMFY_HOLD_MB:
-        waited = 0
-        while jobs and waited < IMAGE_WAIT_S:
-            time.sleep(2)
-            waited += 2
-            jobs, held = comfy_images.status()
-        comfy_images.free()
-        _gpu_state["comfy_dirty"] = False
-        log(f"voice: ComfyUI released {held} MB of VRAM for voice-tts")
-    free_mb = comfy_images.vram_free_mb()
-    if 0 <= free_mb < voice_tts.VOICE_VRAM_MB:
-        gone = comfy_images.unload_lmstudio_gpu_models(log)
-        with _lock:
-            _model_state["at"] = 0.0
-        threading.Thread(target=ensure_cpu_models, args=("after voice unload",), daemon=True).start()
-        return f"unloaded {', '.join(gone) or 'nothing'} (only {free_mb} MB VRAM free)"
-    return f"{free_mb} MB VRAM free, nothing unloaded"
-
-
-def voice_exit():
-    with _gpu:
-        _gpu_state["voice_busy"] = False
-        _gpu_state["voice_dirty"] = True
-        _gpu.notify_all()
+        comfy_dirty = _gpu_state["comfy_dirty"]
+    try:
+        jobs, held = comfy_images.status()
+        if comfy_dirty or held > COMFY_HOLD_MB:
+            waited = 0
+            while jobs and waited < IMAGE_WAIT_S:
+                time.sleep(2)
+                waited += 2
+                jobs, held = comfy_images.status()
+            comfy_images.free()
+            with _gpu:
+                _gpu_state["comfy_dirty"] = False
+                _sidecar_probe_cache["comfy_at"] = time.time()
+            log(f"voice: ComfyUI released {held} MB of VRAM for voice-tts")
+        free_mb = comfy_images.vram_free_mb()
+        if 0 <= free_mb < voice_tts.VOICE_VRAM_MB:
+            gone = comfy_images.unload_lmstudio_gpu_models(log)
+            _invalidate_model_state()
+            threading.Thread(target=ensure_cpu_models, args=("after voice unload",), daemon=True).start()
+            gpu_note = f"unloaded {', '.join(gone) or 'nothing'} (only {free_mb} MB VRAM free)"
+        else:
+            gpu_note = f"{free_mb} MB VRAM free, nothing unloaded"
+        with _gpu:
+            _gpu_state["transitioning"] = False
+            _gpu.notify_all()
+    except BaseException:
+        with _gpu:
+            _gpu_state["voice_busy"] = False
+            _gpu_state["transitioning"] = False
+            _gpu.notify_all()
+        raise
+    try:
+        yield gpu_note
+    finally:
+        with _gpu:
+            _gpu_state["voice_busy"] = False
+            _gpu_state["voice_dirty"] = True
+            _gpu_state["transitioning"] = False
+            _sidecar_probe_cache["voice_at"] = 0.0
+            _gpu.notify_all()
 
 
 def log(msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n"
-    with _lock:
+    with _log_lock:
         try:
             if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
                 LOG_FILE.replace(LOG_FILE.with_suffix(".log.old"))
@@ -1385,6 +1566,8 @@ def has_image_gen_intent(body):
     if IMAGE_EDIT_DIRECT_RE.search(snippet):
         return True
     if has_prior_or_attached_image(msgs) and not PURE_IMAGE_QUESTION_RE.search(snippet) and IMAGE_EDIT_FOLLOWUP_RE.search(snippet):
+        if _IMAGE_CONVERT_VERBS_RE.search(snippet) and _OCR_EXTRACT_RE.search(snippet) and not _IMAGE_EDIT_NOUN_RE.search(snippet):
+            return False
         return True
     return False
 
@@ -1747,7 +1930,7 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
     force = door == "openai" and "search_web" in tool_names(body)     # Open WebUI's Web Search switch is on
     if tier not in ("fast", "think", "deep", "qwen4", "flash") or "uses tools" in reason:
         return None
-    if body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_vision_qa") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals"):
+    if is_internal_call(body):
         return None
     if door == "openai" and ((ADVANCED_DECK_TOOLS | FAMILY_TABLE_TOOLS) & tool_names(body)):
         return None   # tool runs its own live search/data pipeline internally
@@ -1808,7 +1991,7 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
         try:
             d = web_search.decide(web_json, text, prev, force=force)
             if d.get("web") and not d.get("weather"):
-                if model and models and is_loaded(models, model):
+                if model and models and is_loaded(models, model) and not gpu_busy_with(model):
                     if on_status:
                         on_status(rich_ui.status_event("🔍 Preparing search query…", done=False))
                     q = write_query(model, text, prev, for_slides=for_slides)
@@ -1892,6 +2075,18 @@ def route_check(body):
     last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
     if not last:
         return {"dispatch": "chat", "reason": "no user message"}
+    features = body.get("features")
+    if isinstance(features, dict) and features.get("image_generation"):
+        return {"dispatch": "chat", "tier": "fast", "reason": "image generation feature enabled"}
+    tool_ids = body.get("tool_ids")
+    if isinstance(tool_ids, list):
+        for tid in tool_ids:
+            if not isinstance(tid, str):
+                continue
+            if tid in ("advanced_deck", "family_table"):
+                return {"dispatch": "chat", "tier": "deep", "reason": f"{tid} tool enabled"}
+            if tid.startswith("server:"):
+                return {"dispatch": "chat", "reason": f"MCP server tool enabled ({tid})"}
     content = last.get("content")
     text = user_text(content)
     if not text or TRIVIAL.match(text) or OPENWEBUI_TASK.match(text) or RAG_TEMPLATE.match(text):
@@ -2310,8 +2505,8 @@ def prepare_openai(body, tier, model, thinking):
             body.setdefault(k, v)
 
 
-def _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry):
-    now = time.time()
+def _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry, ended=None):
+    now = ended if ended is not None else time.time()
     wall_s = max(0.05, now - started)
     gen_s = max(0.05, now - (first_token_at or started))
     # LM Studio's Anthropic stream buffers tool_use JSON until right before message_stop,
@@ -2487,7 +2682,10 @@ def _to_anthropic_content(content):
         if p.get("type") == "text":
             out.append({"type": "text", "text": p.get("text", "")})
         elif p.get("type") == "image_url":
-            url = (p.get("image_url") or {}).get("url", "")
+            iu = p.get("image_url")
+            url = iu.get("url", "") if isinstance(iu, dict) else (iu if isinstance(iu, str) else "")
+            if not url:
+                continue
             m = re.match(r"data:([^;]+);base64,(.*)", url, re.S)
             out.append({"type": "image", "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)}}
                        if m else {"type": "image", "source": {"type": "url", "url": url}})
@@ -2545,7 +2743,9 @@ def openai_to_anthropic(body, model, budget):
     for m in body.get("messages") or []:
         role = m.get("role")
         if role in ("system", "developer"):
-            system.append(m["content"] if isinstance(m.get("content"), str) else user_text(m.get("content")))
+            txt = m["content"] if isinstance(m.get("content"), str) else user_text(m.get("content"))
+            if txt:
+                system.append(txt)
             continue
         if role == "tool":
             tc_id = str(m.get("tool_call_id") or "")
@@ -2602,8 +2802,15 @@ def openai_to_anthropic(body, model, budget):
     if system:
         out["system"] = "\n\n".join(system)
     for k in ("temperature", "top_p", "top_k", "stop"):
-        if k in body:
-            out["stop_sequences" if k == "stop" else k] = body[k] if k != "stop" or isinstance(body[k], list) else [body[k]]
+        val = body.get(k)
+        if val is None:
+            continue
+        if k == "stop":
+            stops = [s for s in (val if isinstance(val, list) else [val]) if isinstance(s, str) and s]
+            if stops:
+                out["stop_sequences"] = stops
+        else:
+            out[k] = val
     return out
 
 
@@ -2668,6 +2875,7 @@ class Handler(BaseHTTPRequestHandler):
             err = obj.get("error") if isinstance(obj, dict) else {"message": str(obj)}
             if not isinstance(err, dict):
                 err = {"message": str(err)}
+            self.close_connection = True
             self._chunk(
                 b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode("utf-8") + b"\n\ndata: [DONE]\n\n"
             )
@@ -2695,16 +2903,7 @@ class Handler(BaseHTTPRequestHandler):
     def _is_openwebui_stream(self, door, body):
         if door != "openai" or not body.get("stream"):
             return False
-        if (
-            body.get("_internal_repair")
-            or body.get("_internal_scene3d")
-            or body.get("_internal_family_table")
-            or body.get("_internal_vision_qa")
-            or body.get("_internal_deep_research")
-            or body.get("_internal_smart_visuals")
-            or has_external_tools(body)
-            or has_structured_response_format(body)
-        ):
+        if is_internal_call(body) or has_external_tools(body) or has_structured_response_format(body):
             return False
         ua = (self.headers.get("User-Agent") or "").lower() if self.headers else ""
         return bool(OPENWEBUI_BUILTIN_MARK <= tool_names(body) or "aiohttp" in ua)
@@ -2813,13 +3012,19 @@ class Handler(BaseHTTPRequestHandler):
         models = lmstudio_models()
         if path in ("", "/health"):
             tiers = {t: plan(t, models)[0] + (" + thinking" if plan(t, models)[1] else "") for t in TIERS}
-            tiers["image"] = "qwen-image-2.1 via ComfyUI" + ("" if comfy_images.available() else " (ComfyUI not running)")
-            tiers["voice"] = "Qwen3-TTS 1.7B" + ("" if voice_tts.available() else " (voice-tts not running)")
+            comfy_ok, voice_ok = _cached_sidecar_available()
+            tiers["image"] = "qwen-image-2.1 via ComfyUI" + ("" if comfy_ok else " (ComfyUI not running)")
+            tiers["voice"] = "Qwen3-TTS 1.7B" + ("" if voice_ok else " (voice-tts not running)")
+            with _gpu:
+                gpu_snap = dict(_gpu_state)
+                cpu_snap = _cpu_inflight
+            with _lock:
+                recent_snap = list(_recent)[::-1]
             self._json(200, {"status": "ok", "uptime_s": int(time.time() - _started), "tiers": tiers,
-                             "gpu": dict(_gpu_state),
+                             "gpu": gpu_snap, "cpu_inflight": cpu_snap,
                              "web": {"tavily_key": web_search.has_key(), "this_month": web_search.usage_this_month()},
                              "loaded": [m for m, s in models.items() if s == "loaded"],
-                             "recent_decisions": list(_recent)[::-1]})
+                             "recent_decisions": recent_snap})
         elif path == "/v1/models":
             now = int(_started)
             labels = MODEL_LABELS
@@ -2837,7 +3042,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?")[0]
         door = "anthropic" if path.startswith("/v1/messages") else "openai"
-        raw_bytes = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            content_len = int(self.headers.get("Content-Length") or 0)
+            if content_len < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError as e:
+            return self._error(400, door, f"bad Content-Length: {e}")
+        raw_bytes = self.rfile.read(content_len)
         if path.startswith("/v1/images/edits"):
             try:
                 fields, images = _parse_images_edit_request(self.headers.get("Content-Type"), raw_bytes)
@@ -2848,6 +3059,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw_bytes or b"{}")
         except Exception as e:
             return self._error(400, door, f"bad JSON: {e}")
+        if not isinstance(body, dict):
+            return self._error(400, door, "JSON body must be an object")
 
         if path == "/route-check":
             return self._json(200, route_check(body))
@@ -2873,15 +3086,16 @@ class Handler(BaseHTTPRequestHandler):
             is_voice, voice_reason = is_voice_chat_request(body, door)
             if is_voice:
                 return self._forward_voice_chat(body, voice_reason)
-        llm_enter()
         try:
             return self._route(path, door, body)
-        finally:
-            llm_exit()
+        except TimeoutError as e:
+            return self._error(503, door, str(e))
 
     def _route(self, path, door, body):
         if path.startswith("/v1/embeddings"):
-            return self._forward(path, body, {"tier": "embeddings", "reason": "passthrough"})
+            emb_model = str(body.get("model") or "embeddings")
+            with gpu_llm_slot(emb_model):
+                return self._forward(path, body, {"tier": "embeddings", "reason": "passthrough"})
 
         asked = body.get("model")
         tier, reason, forced = decide(body, door)
@@ -2900,29 +3114,48 @@ class Handler(BaseHTTPRequestHandler):
                       "a new scene in one go, not to debug or edit one. For a brand-new scene, start a new chat.\n\n")
         if tier is None:
             target = str(body.get("model") or "")
-            waited = model_enter(target)
-            try:
+            if target in CPU_MODELS:
+                with cpu_slot(target):
+                    return self._forward(path, body, {"asked": asked, "tier": "passthrough", "reason": reason})
+            with gpu_llm_slot(target) as waited:
                 return self._forward(path, body, {"asked": asked, "tier": "passthrough", "reason": reason,
                                                   **({"waited_s": waited} if waited >= 1 else {})})
-            finally:
-                model_exit(target)
         tier, reason = fit_context(body, tier, reason, forced)
         models = lmstudio_models()
         model, thinking, budget, note = plan(tier, models, door)
+        warm_stay_qwen4 = False
         if (
             door == "openai"
             and tier == "fast"
             and not forced
             and model == MODELS["fast"]
             and not has_image_gen_intent(body)
-            and not (IMAGE_GEN_TOOLS & tool_names(body))
             and is_loaded(models, MODELS["deep"])
             and not is_loaded(models, MODELS["fast"])
         ):
+            msgs_u = body.get("messages") or []
+            last_u = next((m for m in reversed(msgs_u) if m.get("role") == "user"), None)
+            u_content = last_u.get("content") if last_u else ""
+            u_txt = user_text(u_content)
             model = MODELS["deep"]
-            thinking = False
-            budget = None
-            note = (note + "; " if note else "") + "warm-stay on Qwen 4 (non-thinking, no swap)"
+            if (
+                not has_structured_response_format(body)
+                and (
+                    THINK_PHRASES.search(u_txt)
+                    or DEEP_PHRASES.search(u_txt)
+                    or (has_image(u_content) and VISION_THINK_RE.search(u_txt))
+                )
+                and not PERSONAL_OWUI_TOOLS_RE.search(u_txt)
+            ):
+                tier = "deep"
+                thinking = True
+                budget = DEEP_BUDGET
+                reason = f"{reason}; warm-stay Qwen 4 thinking (vision/explicit)"
+            else:
+                thinking = False
+                budget = None
+                warm_stay_qwen4 = True
+                note = (note + "; " if note else "") + "warm-stay on Qwen 4 (non-thinking, no swap)"
         if (
             door == "openai"
             and tier == "fast"
@@ -2948,24 +3181,9 @@ class Handler(BaseHTTPRequestHandler):
         elif door == "openai" and thinking and budget and is_coding_agent_tools(body):
             budget = AGENT_THINK_BUDGET
             note = (note + "; " if note else "") + f"agent thinking budget {budget}"
-        elif door == "openai" and thinking and budget and body.get("_internal_repair"):
-            budget = HTML_REPAIR_THINK_BUDGET
-            note = (note + "; " if note else "") + f"auto-repair thinking budget {budget}"
-        elif door == "openai" and thinking and budget and body.get("_internal_advanced_deck"):
-            budget = ADVANCED_DECK_THINK_BUDGET
-            note = (note + "; " if note else "") + f"advanced deck thinking budget {budget}"
-        elif door == "openai" and thinking and budget and body.get("_internal_vision_qa"):
-            budget = VISION_QA_THINK_BUDGET
-            note = (note + "; " if note else "") + f"vision qa thinking budget {budget}"
-        elif door == "openai" and thinking and budget and body.get("_internal_family_table"):
-            budget = FAMILY_TABLE_THINK_BUDGET
-            note = (note + "; " if note else "") + f"family table thinking budget {budget}"
-        elif door == "openai" and thinking and budget and body.get("_internal_deep_research"):
-            budget = DEEP_RESEARCH_THINK_BUDGET
-            note = (note + "; " if note else "") + f"deep research thinking budget {budget}"
-        elif door == "openai" and thinking and budget and body.get("_internal_smart_visuals"):
-            budget = SMART_VISUALS_THINK_BUDGET
-            note = (note + "; " if note else "") + f"smart visuals thinking budget {budget}"
+        elif door == "openai" and thinking and budget and (ib := next((v for k, v in _INTERNAL_BUDGETS.items() if body.get(k)), None)):
+            budget, ib_label = ib
+            note = (note + "; " if note else "") + f"{ib_label} thinking budget {budget}"
         elif door == "openai" and thinking and budget and (sel := select_custom_tools(body))["tools"] and sel["budget"]:
             budget = sel["budget"]
             note = (note + "; " if note else "") + f"{sel['label'].lower()} thinking budget {budget}"
@@ -2983,12 +3201,23 @@ class Handler(BaseHTTPRequestHandler):
         if busy and tier not in ("screen", "3d", "flash", "background") and not is_coding_request(tier, reason) \
                 and installed(models, FLASH_MODEL) \
                 and estimate_tokens(body) + REPLY_ROOM["flash"] <= CONTEXT_WINDOW["flash"]:
-            # another model is mid-task on the GPU: loading this one would wait for it (or, without the swap guard,
+            # another consumer is mid-task on the GPU: loading this one would wait for it (or, without the swap guard,
             # eject it). Everyday questions go to Flash on the CPU now instead; coding, 3D, browser tasks still wait.
             entry["_notice"] = FLASH_NOTICE.format(busy=MODEL_LABELS.get(busy, busy))
             tier, model, thinking, budget = "flash", FLASH_MODEL, False, None
             entry.update(tier=tier, model=model, thinking=False, swap=False,
                          reason=entry["reason"] + f"; GPU busy with {busy}: redirected to Flash (CPU)")
+        if tier == "background" and estimate_tokens(body) + len(json.dumps(body.get("tools", ""))) / 3.5 \
+                <= BACKGROUND_LFM_MAX_TOKENS and installed(models, ROUTER_MODEL):
+            # titles, tags, follow-ups: the CPU labeller does them, so they never load or unload a GPU model
+            model = entry["model"] = ROUTER_MODEL
+            entry["reason"] = "background call (titles, tags, follow-ups) on LFM3 (CPU, never swaps a GPU model)"
+            entry["swap"] = False
+            for k in ("max_tokens", "max_completion_tokens"):
+                if body.get(k):
+                    body[k] = min(int(body[k]), 2048)
+            if not body.get("max_tokens") and not body.get("max_completion_tokens"):
+                body["max_tokens"] = 2048
         if model in CPU_LOAD and models and not is_loaded(models, model):
             ensure_cpu_models(f"{model} needed now")    # load it manually first: a JIT load would get a TTL
             entry["reloaded"] = model
@@ -2996,7 +3225,9 @@ class Handler(BaseHTTPRequestHandler):
         if owui_stream:
             entry["_owui_stream"] = True
             if str(asked or "").lower() in ("auto", "local-auto"):
-                entry["_owui_selected_model"] = tier
+                entry["_owui_selected_model"] = (
+                    "warm-qwen4" if (warm_stay_qwen4 and tier == "fast" and model == MODELS["deep"]) else tier
+                )
 
         def _live_status(ev):
             if owui_stream:
@@ -3010,17 +3241,6 @@ class Handler(BaseHTTPRequestHandler):
         )
         if live:
             entry.update(live)
-        if tier == "background" and estimate_tokens(body) + len(json.dumps(body.get("tools", ""))) / 3.5 \
-                <= BACKGROUND_LFM_MAX_TOKENS and installed(models, ROUTER_MODEL):
-            # titles, tags, follow-ups: the CPU labeller does them, so they never load or unload a GPU model
-            model = entry["model"] = ROUTER_MODEL
-            entry["reason"] = "background call (titles, tags, follow-ups) on LFM3 (CPU, never swaps a GPU model)"
-            entry["swap"] = False
-            for k in ("max_tokens", "max_completion_tokens"):
-                if body.get(k):
-                    body[k] = min(int(body[k]), 2048)
-            if not body.get("max_tokens") and not body.get("max_completion_tokens"):
-                body["max_tokens"] = 2048
         entered = model
         if owui_stream and entered not in CPU_MODELS:
             tier_label = MODEL_LABELS.get(tier) or MODEL_LABELS.get(entered, entered)
@@ -3038,13 +3258,13 @@ class Handler(BaseHTTPRequestHandler):
                     tier=tier, model=entered,
                 )
                 entry["_owui_loading_status"] = True
-        waited = model_enter(entered)
-        if waited >= 1:
-            entry["waited_s"] = waited          # waited for another model's request to finish before swapping
-        try:
+        if entered in CPU_MODELS:
+            with cpu_slot(entered):
+                return self._dispatch(path, door, body, tier, model, thinking, budget, models, entry)
+        with gpu_llm_slot(entered) as waited:
+            if waited >= 1:
+                entry["waited_s"] = waited          # waited for another GPU consumer to finish before swapping
             return self._dispatch(path, door, body, tier, model, thinking, budget, models, entry)
-        finally:
-            model_exit(entered)                 # exactly what was reserved, even if _dispatch changed the model
 
     def _route_3d_coder(self, body, asked, excerpts=None):
         """The 3D coder (picked by name or routed via 3d tier): its own system prompt, a thinking cap, stall watchdog."""
@@ -3070,14 +3290,11 @@ class Handler(BaseHTTPRequestHandler):
             inject_system(body, "openai", THREED_CODER_SYSTEM)
         body["max_tokens"] = max(int(body.get("max_tokens") or 0), THREED_CODER_BUDGET + THREED_CODER_ANSWER_TOKENS)
         body.pop("max_completion_tokens", None)
-        waited = model_enter(model)
-        if waited >= 1:
-            entry["waited_s"] = waited
-        try:
+        with gpu_llm_slot(model) as waited:
+            if waited >= 1:
+                entry["waited_s"] = waited
             entry["translated"] = "openai->anthropic for thinking cap"
             return self._forward_translated(body, model, THREED_CODER_BUDGET, entry)
-        finally:
-            model_exit(model)
 
     def _dispatch(self, path, door, body, tier, model, thinking, budget, models, entry):
         orig_owui_terminal = (
@@ -3304,7 +3521,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _coding_brief(body, tier, entry):
-        if body.get("_internal_repair") or body.get("_internal_advanced_deck") or body.get("_internal_family_table") or body.get("_internal_vision_qa") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals") or has_external_tools(body):
+        if is_internal_call(body) or has_external_tools(body):
             return
         reason = entry.get("reason", "")
         if not needs_coding_brief(tier, reason):
@@ -3329,25 +3546,31 @@ class Handler(BaseHTTPRequestHandler):
         if not comfy_images.available():
             return self._error(503, "openai", "ComfyUI is not running on 127.0.0.1:8188 (start-llm-stack.ps1 starts it)")
         data, status = [], 200
-        entry["gpu"] = image_enter()
         try:
-            for _ in range(n):
-                png, info = run_one()
-                item = {"b64_json": base64.b64encode(png).decode()}
-                if info.get("enhanced_prompt"):
-                    item["revised_prompt"] = str(info["enhanced_prompt"])[:4000]
-                data.append(item)
-                for k in ("width", "height", "steps", "seed", "source_images"):
-                    if k in info:
-                        entry[k] = info[k]
-        except Exception as e:
-            status = 500
-            entry["error"] = f"{e.__class__.__name__}: {e}"[:400]
-        finally:
-            image_exit()
+            with image_slot() as gpu_note:
+                entry["gpu"] = gpu_note
+                try:
+                    for _ in range(n):
+                        png, info = run_one()
+                        item = {"b64_json": base64.b64encode(png).decode()}
+                        if info.get("enhanced_prompt"):
+                            item["revised_prompt"] = str(info["enhanced_prompt"])[:4000]
+                        data.append(item)
+                        for k in ("width", "height", "steps", "seed", "source_images"):
+                            if k in info:
+                                entry[k] = info[k]
+                except Exception as e:
+                    status = 500
+                    entry["error"] = f"{e.__class__.__name__}: {e}"[:400]
+        except TimeoutError as e:
+            status = 503
+            entry["error"] = str(e)[:400]
         entry.update(time=time.strftime("%H:%M:%S"), status=status, images=len(data),
                      seconds=round(time.time() - started, 1))
-        _recent.append(entry)
+        with _lock:
+            _recent.append(entry)
+        if entry.get("swap"):
+            _invalidate_model_state()
         log(json.dumps(entry))
         if status != 200:
             return self._error(status, "openai", entry["error"])
@@ -3357,8 +3580,11 @@ class Handler(BaseHTTPRequestHandler):
         prompt = str(body.get("prompt") or "").strip()
         if not prompt:
             return self._error(400, "openai", "prompt is required")
-        n = max(1, min(int(body.get("n") or 1), 4))
-        kw = _image_kwargs(body)
+        try:
+            n = max(1, min(int(body.get("n") or 1), 4))
+            kw = _image_kwargs(body)
+        except (ValueError, TypeError) as e:
+            return self._error(400, "openai", f"invalid image parameter: {e}")
         entry = {"asked": body.get("model"), "tier": "image", "model": "qwen-image-2.1", "prompt": prompt[:120]}
         return self._run_comfy_image_job(entry, n, lambda: comfy_images.generate(prompt, **kw))
 
@@ -3368,11 +3594,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "openai", "prompt is required")
         if not images:
             return self._error(400, "openai", "at least one source image is required")
-        n = max(1, min(int(body.get("n") or 1), 4))
-        kw = _image_kwargs(body)
-        edit_kw = {k: kw[k] for k in ("size", "steps", "seed", "negative", "unet", "text_encoder", "prefix") if kw[k] is not None}
-        if body.get("resolution") not in (None, ""):
-            edit_kw["resolution"] = int(body["resolution"])
+        try:
+            n = max(1, min(int(body.get("n") or 1), 4))
+            kw = _image_kwargs(body)
+            edit_kw = {k: kw[k] for k in ("size", "steps", "seed", "negative", "unet", "text_encoder", "prefix") if kw[k] is not None}
+            if body.get("resolution") not in (None, ""):
+                edit_kw["resolution"] = int(body["resolution"])
+        except (ValueError, TypeError) as e:
+            return self._error(400, "openai", f"invalid image edit parameter: {e}")
         entry = {"asked": body.get("model"), "tier": "image-edit", "model": "qwen-image-2.1",
                  "prompt": prompt[:120], "source_images": len(images)}
         return self._run_comfy_image_job(entry, n, lambda: comfy_images.edit(prompt, images, **edit_kw))
@@ -3383,27 +3612,35 @@ class Handler(BaseHTTPRequestHandler):
         if not voice_tts.available():
             return self._error(503, "openai", "Voice TTS server is not running on 127.0.0.1:8945 (start-llm-stack.ps1 starts it)")
         entry = {"asked": body.get("model"), "tier": "audio-speech", "model": "voice-tts"}
-        entry["gpu"] = voice_enter()
         try:
-            st, ctype, raw = voice_tts.speech_bytes(body)
-            entry.update(time=time.strftime("%H:%M:%S"), status=st, bytes=len(raw), seconds=round(time.time() - started, 1))
-            _recent.append(entry)
+            with voice_slot() as gpu_note:
+                entry["gpu"] = gpu_note
+                try:
+                    st, ctype, raw = voice_tts.speech_bytes(body)
+                    entry.update(time=time.strftime("%H:%M:%S"), status=st, bytes=len(raw), seconds=round(time.time() - started, 1))
+                    with _lock:
+                        _recent.append(entry)
+                    log(json.dumps(entry))
+                    if st != 200:
+                        return self._error(st, "openai", raw.decode("utf-8", "replace")[:300])
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except Exception as e:
+                    entry.update(time=time.strftime("%H:%M:%S"), status=500, error=str(e)[:200], seconds=round(time.time() - started, 1))
+                    with _lock:
+                        _recent.append(entry)
+                    log(json.dumps(entry))
+                    return self._error(500, "openai", f"Voice TTS failed: {e}")
+        except TimeoutError as e:
+            entry.update(time=time.strftime("%H:%M:%S"), status=503, error=str(e)[:200], seconds=round(time.time() - started, 1))
+            with _lock:
+                _recent.append(entry)
             log(json.dumps(entry))
-            if st != 200:
-                return self._error(st, "openai", raw.decode("utf-8", "replace")[:300])
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
-        except Exception as e:
-            entry.update(time=time.strftime("%H:%M:%S"), status=500, error=str(e)[:200], seconds=round(time.time() - started, 1))
-            _recent.append(entry)
-            log(json.dumps(entry))
-            return self._error(500, "openai", f"Voice TTS failed: {e}")
-        finally:
-            voice_exit()
+            return self._error(503, "openai", str(e))
 
     @staticmethod
     def _resolve_story_input(messages):
@@ -3464,15 +3701,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 emit({"reasoning_content": "Freeing GPU VRAM for voice cloning...\n"})
 
-            entry["gpu"] = voice_enter()
-            try:
+            with voice_slot() as gpu_note:
+                entry["gpu"] = gpu_note
                 res = voice_tts.narrate_stream(
                     {"text": story_input},
                     on_progress=(lambda m: emit({"reasoning_content": m + "\n"})) if stream else None,
                     should_stop=lambda: northcua_harness.socket_disconnected(self.connection),
                 )
-            finally:
-                voice_exit()
 
             answer = voice_tts.format_narration_markdown(res)
             entry.update(language=res.get("language"), words=res.get("word_count"),
@@ -3491,8 +3726,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             status = "200 (client disconnected)"
+        except TimeoutError as e:
+            self.close_connection = True
+            status = 503
+            entry["error"] = str(e)[:200]
+            try:
+                if stream:
+                    emit({"content": f"⚠️ **Voice narration error:** {e}"})
+                    emit({}, "stop")
+                    self._chunk(b"data: [DONE]\n\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                else:
+                    self._error(503, "openai", str(e))
+            except Exception:
+                pass
         except Exception as e:
+            self.close_connection = True
             if "cancelled by client" in str(e).lower():
                 status = "200 (client disconnected)"
             else:
@@ -3510,7 +3762,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
         entry.update(time=time.strftime("%H:%M:%S"), stream=stream, status=status, seconds=round(time.time() - started, 1))
-        _recent.append(entry)
+        with _lock:
+            _recent.append(entry)
+        if entry.get("swap"):
+            _invalidate_model_state()
         log(json.dumps(entry))
 
     # -- plain proxy (streams whatever LM Studio sends)
@@ -3544,27 +3799,39 @@ class Handler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             status = resp.status
             if resp.status >= 500:
+                _invalidate_model_state()
                 raw = resp.read()
                 log(f"UPSTREAM {resp.status} before any output (model {body.get('model')}), retrying in "
                     f"{RETRY_WAIT_S} s: {raw[:300].decode('utf-8', 'replace')}")
                 conn.close()
                 time.sleep(RETRY_WAIT_S)
+                if client_aborted[0]:
+                    raise ConnectionAbortedError("client disconnected before retry")
                 conn = http.client.HTTPConnection(LMSTUDIO_HOST, LMSTUDIO_PORT, timeout=UPSTREAM_TIMEOUT_S)
                 conn_ref[0] = conn
                 conn.request("POST", path, payload, headers)
                 resp = conn.getresponse()
                 status = f"{resp.status} (after retry)"
-                if resp.status >= 500:
-                    raw = resp.read()
-                    wait_done.set()
-                    log(f"UPSTREAM ERROR {resp.status} after retry: {raw[:600].decode('utf-8', 'replace')}")
-                    self._error(502, "anthropic" if path.startswith("/v1/messages") else "openai",
-                                readable_upstream_error(raw, body.get("model")))
-                    conn.close()
-                    self._record(entry, body, payload, started, status)
-                    return
-            if body.get("stream"):
+            if resp.status == 404 or resp.status >= 500:
+                _invalidate_model_state()
+            if resp.status >= 400:
+                raw = resp.read()
                 wait_done.set()
+                log(f"UPSTREAM ERROR {status} (model {body.get('model')}): {raw[:600].decode('utf-8', 'replace')}")
+                hdrs = {"X-Router-Tier": str(entry.get("tier")), "X-Router-Model": str(entry.get("model", body.get("model")))}
+                door_err = "anthropic" if path.startswith("/v1/messages") else "openai"
+                err_msg = readable_upstream_error(raw, body.get("model"))
+                err_obj = (
+                    {"type": "error", "error": {"type": "upstream_error", "message": err_msg}}
+                    if door_err == "anthropic"
+                    else {"error": {"message": err_msg, "type": "upstream_error"}}
+                )
+                self._json(502 if resp.status >= 500 else resp.status, err_obj, hdrs)
+                if getattr(self, "_sse_started", False):
+                    self.close_connection = True
+                conn.close()
+                self._record(entry, body, payload, started, status)
+                return
             if not getattr(self, "_sse_started", False):
                 self.send_response(resp.status)
                 self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
@@ -3605,48 +3872,75 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
                 self._record(entry, body, payload, started, status)
                 return
-            error_sample = b""
             # token counting for the other shapes (2026-11-10): Anthropic streams (Claude Code) are read, not changed;
             # non-streaming bodies (Open WebUI titles/tags, scripts, embeddings) are copied to read their "usage"
             is_anth_stream = bool(body.get("stream")) and resp.status < 400 and path.startswith("/v1/messages")
             body_copy = bytearray() if not body.get("stream") and resp.status < 400 else None
             sse_buf = b""
+            got_output = False
             first_token_at = None
             in_tokens, out_tokens, out_chars = 0, 0, 0
             out_text_parts = []
             photo_rw = (
                 rich_ui.PhotoStreamRewriter(ui_meta.get("verified_images"))
-                if is_oai_stream and entry.get("_owui_stream")
+                if is_oai_stream and entry.get("_owui_stream") and ui_meta.get("verified_images")
                 else None
             )
             saw_done = False
             saw_tool_calls = False
+            skip_next_blank = False
+            stalled = False
             while True:
-                chunk = resp.read1(65536)
+                try:
+                    chunk = resp.read1(65536)
+                except TimeoutError:
+                    if body.get("stream"):
+                        msg = (f"The model stopped responding (no output for {STREAM_IDLE_S // 60} minutes), "
+                               "probably because the PC ran short of memory. Please send the message again.")
+                        log(f"WATCHDOG: {body.get('model')} gave no output for {STREAM_IDLE_S} s, request ended")
+                        status = "stalled (watchdog)"
+                        stalled = True
+                        self.close_connection = True
+                        if is_anth_stream:
+                            self._chunk(b"event: error\ndata: " + json.dumps({"type": "error", "error": {"type": "model_stalled", "message": msg}}).encode() + b"\n\n")
+                        else:
+                            self._chunk(b"data: " + json.dumps({"error": {"message": msg, "type": "model_stalled"}}).encode() + b"\n\n")
+                        break
+                    raise
                 if not chunk:
                     break
-                if resp.status >= 400 and len(error_sample) < 600:
-                    error_sample += chunk
+                if body.get("stream") and not got_output:
+                    got_output = True
+                    if conn.sock and hasattr(conn.sock, "settimeout"):
+                        try:
+                            conn.sock.settimeout(STREAM_IDLE_S)
+                        except OSError:
+                            pass
                 if is_oai_stream:
                     sse_buf += chunk
-                    rewritten = bytearray() if photo_rw is not None else None
+                    out_buf = bytearray()
                     while b"\n" in sse_buf:
-                        sline, sse_buf = sse_buf.split(b"\n", 1)
-                        sline = sline.strip()
+                        raw_line, sse_buf = sse_buf.split(b"\n", 1)
+                        sline = raw_line.strip()
                         if not sline:
+                            if photo_rw is None:
+                                if skip_next_blank:
+                                    skip_next_blank = False
+                                else:
+                                    out_buf.extend(raw_line + b"\n")
                             continue
                         if sline == b"data: [DONE]":
                             saw_done = True
+                            skip_next_blank = True
                             continue
+                        skip_next_blank = False
                         if not sline.startswith(b"data: "):
-                            if rewritten is not None:
-                                rewritten.extend(sline + b"\n")
+                            out_buf.extend((sline + b"\n") if photo_rw is not None else (raw_line + b"\n"))
                             continue
                         try:
                             sev = json.loads(sline[6:])
                         except ValueError:
-                            if rewritten is not None:
-                                rewritten.extend(sline + b"\n\n")
+                            out_buf.extend((sline + b"\n\n") if photo_rw is not None else (raw_line + b"\n"))
                             continue
                         drop_empty_delta = False
                         for ch in sev.get("choices") or []:
@@ -3675,7 +3969,7 @@ class Handler(BaseHTTPRequestHandler):
                                 tail_piece = photo_rw.flush()
                                 if tail_piece:
                                     out_text_parts.append(tail_piece)
-                                    rewritten.extend(
+                                    out_buf.extend(
                                         b"data: "
                                         + json.dumps({
                                             "id": sev.get("id") or "chatcmpl-tail",
@@ -3690,13 +3984,12 @@ class Handler(BaseHTTPRequestHandler):
                         if su:
                             in_tokens = int(su.get("prompt_tokens") or su.get("input_tokens") or in_tokens)
                             out_tokens = int(su.get("completion_tokens") or su.get("output_tokens") or out_tokens)
-                        if rewritten is not None and not drop_empty_delta:
-                            rewritten.extend(b"data: " + json.dumps(sev, ensure_ascii=False).encode("utf-8") + b"\n\n")
-                    if rewritten is not None:
-                        chunk = bytes(rewritten)
-                    elif b"data: [DONE]" in chunk:
-                        saw_done = True
-                        chunk = chunk.replace(b"data: [DONE]\r\n\r\n", b"").replace(b"data: [DONE]\n\n", b"").replace(b"data: [DONE]", b"")
+                        if photo_rw is not None:
+                            if not drop_empty_delta:
+                                out_buf.extend(b"data: " + json.dumps(sev, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                        else:
+                            out_buf.extend(raw_line + b"\n")
+                    chunk = bytes(out_buf)
                 elif is_anth_stream:
                     sse_buf += chunk
                     while b"\n" in sse_buf:
@@ -3720,7 +4013,13 @@ class Handler(BaseHTTPRequestHandler):
                     body_copy += chunk
                 if chunk:
                     self._chunk(chunk)
-            if is_oai_stream:
+            gen_ended = time.time()
+            if is_oai_stream and not stalled:
+                rem_line = sse_buf.strip()
+                if rem_line == b"data: [DONE]":
+                    saw_done = True
+                elif rem_line:
+                    self._chunk(sse_buf + b"\n\n")
                 if photo_rw is not None:
                     rem = photo_rw.flush()
                     if rem:
@@ -3766,7 +4065,7 @@ class Handler(BaseHTTPRequestHandler):
                 if in_tokens <= 0:
                     in_tokens = estimate_tokens(body)
                 if out_tokens > 0:
-                    usage_stats = _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry)
+                    usage_stats = _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry, ended=gen_ended)
                     self._chunk(b"data: " + json.dumps({
                         "id": "chatcmpl-usage",
                         "object": "chat.completion.chunk",
@@ -3777,8 +4076,10 @@ class Handler(BaseHTTPRequestHandler):
                     }).encode() + b"\n\n")
                 if saw_done:
                     self._chunk(b"data: [DONE]\n\n")
+            elif is_oai_stream and stalled:
+                self._chunk(b"data: [DONE]\n\n")
             elif is_anth_stream and (in_tokens or out_tokens):
-                _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry)
+                _build_usage_stats(in_tokens, out_tokens, started, first_token_at, entry, ended=gen_ended)
             elif body_copy:
                 try:   # no stream timing here, so no tok/s: just the counts
                     bi, bo = token_ledger.usage_counts(json.loads(bytes(body_copy)).get("usage"))
@@ -3791,11 +4092,11 @@ class Handler(BaseHTTPRequestHandler):
             wait_done.set()
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-            if error_sample:
-                log(f"UPSTREAM ERROR {status}: {error_sample[:600].decode('utf-8', 'replace')}")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             status = f"{status} (client disconnected)"
         except Exception as e:
+            self.close_connection = True
             if client_aborted[0]:
                 status = f"{status} (client disconnected)"
             else:
@@ -3845,16 +4146,21 @@ class Handler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             status = resp.status
             if resp.status >= 500:
+                _invalidate_model_state()
                 raw = resp.read()
                 log(f"UPSTREAM {resp.status} before any output (model {model}), retrying in {RETRY_WAIT_S} s: "
                     f"{raw[:300].decode('utf-8', 'replace')}")
                 conn.close()
                 time.sleep(RETRY_WAIT_S)
+                if client_aborted[0]:
+                    raise ConnectionAbortedError("client disconnected before retry")
                 conn = http.client.HTTPConnection(LMSTUDIO_HOST, LMSTUDIO_PORT, timeout=UPSTREAM_TIMEOUT_S)
                 conn_ref[0] = conn
                 conn.request("POST", "/v1/messages", payload, hdr)
                 resp = conn.getresponse()
                 status = resp.status
+            if resp.status == 404 or resp.status >= 500:
+                _invalidate_model_state()
             hdrs = {"X-Router-Tier": entry["tier"], "X-Router-Model": model}
             if resp.status >= 400 or not stream:
                 raw = resp.read()
@@ -3901,8 +4207,12 @@ class Handler(BaseHTTPRequestHandler):
             first_token_at = None
             in_tokens, out_tokens = 0, 0
             answer, footer_done = [], False
-            photo_rw_t = rich_ui.PhotoStreamRewriter(ui_meta.get("verified_images")) if entry.get("_owui_stream") else None
-            thought, thought_len, checked_at, looped = [], 0, 0, False
+            photo_rw_t = (
+                rich_ui.PhotoStreamRewriter(ui_meta.get("verified_images"))
+                if entry.get("_owui_stream") and ui_meta.get("verified_images")
+                else None
+            )
+            thought, thought_tail, thought_len, checked_at, looped = [], "", 0, 0, False
             cur_tool_idx = -1
             pending_tools = OrderedDict()
             seen_tool_sigs = set()
@@ -3949,6 +4259,7 @@ class Handler(BaseHTTPRequestHandler):
                            "probably because the PC ran short of memory. Please send the message again.")
                     log(f"WATCHDOG: {model} gave no output for {STREAM_IDLE_S} s, request ended")
                     status = "stalled (watchdog)"
+                    self.close_connection = True
                     self._chunk(b"data: " + json.dumps({"error": {"message": msg, "type": "model_stalled"}}).encode()
                                 + b"\n\n")
                     break
@@ -3956,7 +4267,11 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 if not got_output:   # after the first bytes (model loaded, prompt read): watch for stalls
                     got_output = True
-                    conn.sock.settimeout(STREAM_IDLE_S)
+                    if conn.sock and hasattr(conn.sock, "settimeout"):
+                        try:
+                            conn.sock.settimeout(STREAM_IDLE_S)
+                        except OSError:
+                            pass
                 buf += chunk
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
@@ -3995,12 +4310,14 @@ class Handler(BaseHTTPRequestHandler):
                                 answer.append(out_t)
                                 emit({"content": out_t})
                         elif dtype == "thinking_delta":
-                            emit({"reasoning_content": dl.get("thinking", "")})
-                            thought.append(dl.get("thinking", ""))
-                            thought_len += len(thought[-1])
+                            piece = dl.get("thinking", "")
+                            emit({"reasoning_content": piece})
+                            thought.append(piece)
+                            thought_len += len(piece)
+                            thought_tail = (thought_tail + piece)[-16000:]
                             if thought_len - checked_at >= LOOP_CHECK_EVERY:
                                 checked_at = thought_len
-                                if thinking_loops("".join(thought)):
+                                if thinking_loops(thought_tail):
                                     looped = True
                                     break
                         elif dtype == "input_json_delta":
@@ -4018,6 +4335,7 @@ class Handler(BaseHTTPRequestHandler):
                             if tool_looped:
                                 break
                     elif etype == "message_delta":
+                        gen_ended = time.time()
                         if pending_tools:
                             for blk in list(pending_tools.values()):
                                 _finalize_tool_block(blk)
@@ -4064,7 +4382,7 @@ class Handler(BaseHTTPRequestHandler):
                         eff_out = out_tokens or max(1, int(written_chars / 3.8))
                         if not (in_tokens and out_tokens):
                             entry["tokens_estimated"] = True
-                        usage_stats = _build_usage_stats(eff_in, eff_out, started, first_token_at, entry)
+                        usage_stats = _build_usage_stats(eff_in, eff_out, started, first_token_at, entry, ended=gen_ended)
                         fin = "tool_calls" if (saw_tool_use or stop_reason == "tool_use") else FINISH.get(stop_reason, "stop")
                         emit({}, fin, usage=usage_stats)
                 if tool_looped:
@@ -4101,8 +4419,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             status = f"{status} (client disconnected)"
         except Exception as e:
+            self.close_connection = True
             if client_aborted[0]:
                 status = f"{status} (client disconnected)"
             else:
@@ -4141,6 +4461,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 entry.update(harness_steps=res["steps"], harness_status=res["status"], start_url=res["url"])
                 if res.get("terminal_status") == "cancelled":
+                    self.close_connection = True
                     status = "200 (client disconnected)"
                     self._record(entry, body, payload, started, status)
                     return
@@ -4183,6 +4504,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             entry.update(harness_steps=res["steps"], harness_status=res["status"], start_url=res["url"])
             if res.get("terminal_status") == "cancelled":
+                self.close_connection = True
                 status = "200 (client disconnected)"
             else:
                 emit({"content": res["answer"]})
@@ -4191,8 +4513,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             status = "200 (client disconnected)"
         except Exception as e:
+            self.close_connection = True
             status = f"failed: {e.__class__.__name__}: {e}"
             try:
                 self._error(502, "openai", f"NorthCUA Harness failed: {e}")
@@ -4217,6 +4541,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 entry.update(desktop_steps=res["steps"], desktop_status=res["status"])
                 if res.get("terminal_status") == "cancelled":
+                    self.close_connection = True
                     status = "200 (client disconnected)"
                     self._record(entry, body, payload, started, status)
                     return
@@ -4258,6 +4583,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             entry.update(desktop_steps=res["steps"], desktop_status=res["status"])
             if res.get("terminal_status") == "cancelled":
+                self.close_connection = True
                 status = "200 (client disconnected)"
             else:
                 emit({"content": res["answer"]})
@@ -4266,8 +4592,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             status = "200 (client disconnected)"
         except Exception as e:
+            self.close_connection = True
             status = f"failed: {e.__class__.__name__}: {e}"
             try:
                 self._error(502, "openai", f"NorthCUA Desktop failed: {e}")
@@ -4310,6 +4638,7 @@ class Handler(BaseHTTPRequestHandler):
                 if res.get("url"):
                     entry["last_url"] = res["url"]
                 if res.get("terminal_status") == "cancelled":
+                    self.close_connection = True
                     status = "200 (client disconnected)"
                     self._record(entry, body, payload, started, status)
                     return
@@ -4367,6 +4696,7 @@ class Handler(BaseHTTPRequestHandler):
             if res.get("url"):
                 entry["last_url"] = res["url"]
             if res.get("terminal_status") == "cancelled":
+                self.close_connection = True
                 status = "200 (client disconnected)"
             else:
                 emit({"content": res["answer"]})
@@ -4375,8 +4705,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             status = "200 (client disconnected)"
         except Exception as e:
+            self.close_connection = True
             status = f"failed: {e.__class__.__name__}: {e}"
             try:
                 self._error(502, "openai", f"Browser MCP loop failed: {e}")
@@ -4462,7 +4794,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @classmethod
     def _html_footer_with_repair(cls, body, text, model, entry, emit_fn=None, status_fn=None):
-        if body.get("_internal_repair") or body.get("_internal_scene3d") or body.get("_internal_family_table") or body.get("_internal_vision_qa") or body.get("_internal_deep_research") or body.get("_internal_smart_visuals") or has_external_tools(body) or has_structured_response_format(body):
+        if is_internal_call(body) or has_external_tools(body) or has_structured_response_format(body):
             return None
         low = (text or "").lower()
         if "</html>" not in low and ">>>>>>> replace" not in low:
@@ -4534,7 +4866,10 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         entry.update(time=time.strftime("%H:%M:%S"), stream=bool(body.get("stream")), status=status,
                      seconds=round(time.time() - started, 1), request_kb=len(payload) // 1024)
-        _recent.append(entry)
+        with _lock:
+            _recent.append(entry)
+        if entry.get("swap"):
+            _invalidate_model_state()
         log(json.dumps(entry))
         if entry.get("input_tokens") or entry.get("output_tokens"):   # token ledger (token-usage.csv), kept forever
             ua = self.headers.get("User-Agent", "") if self.headers else ""
@@ -4546,16 +4881,7 @@ class Handler(BaseHTTPRequestHandler):
                 seconds=entry.get("seconds", ""), status=status, user_agent=ua)
 
 
-class ExclusiveServer(ThreadingHTTPServer):
-    """Python's HTTP server sets SO_REUSEADDR, which on Windows lets a second process bind the same port: 31 routers
-    shared :4000 on 2026-11-08 (each with its own in-flight counts, so the swap guard and Flash redirect broke).
-    Exclusive use makes a second copy fail to start instead."""
-    allow_reuse_address = False
-
-    def server_bind(self):
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+ExclusiveServer = local_guard.ExclusiveServer
 
 
 def router_already_running():

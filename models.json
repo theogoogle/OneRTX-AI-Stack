@@ -9,29 +9,18 @@
       "tier": "fast",
       "placement": "GPU",
       "context": 196608,
-      "notes": "Flash GPU: everyday chat, vision, Vision QA, web-grounded answers (~53-55 tok/s on 12 GB RTX GPU)"
+      "notes": "Flash GPU: everyday chat (cold GPU / explicit fast), vision, image-generation tool calling, web-grounded answers (~53-55 tok/s on 12 GB RTX GPU)"
     },
     {
-      "id": "qwen3.8-27b-gsq-rco",
-      "hf_repo": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
-      "file": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
-      "size_gb": 12.12,
+      "id": "qwen4-35b-a3b",
+      "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf (+ 00002-of-00002.gguf & mmproj-BF16.gguf)",
+      "size_gb": 37.14,
       "module": "core",
-      "tier": "think",
-      "placement": "Hybrid GPU/CPU",
-      "context": 65536,
-      "notes": "Coding / Planning: single-file apps, logic, Open Code & Claude Code primary coder (~12.3 tok/s)"
-    },
-    {
-      "id": "qwen3.6-35b-a3b",
-      "hf_repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
-      "file": "Qwen3.6-35B-A3B-UD-Q4_K_S.gguf",
-      "size_gb": 22.68,
-      "module": "core",
-      "tier": "deep",
-      "placement": "Hybrid GPU/CPU MoE",
+      "tier": "deep / think / code",
+      "placement": "Hybrid GPU/CPU MoE (q8_0 KV)",
       "context": 262144,
-      "notes": "Pro tier: complex reasoning, 3D simulations, power-tool orchestration, long-context overflow (~45-50 tok/s)"
+      "notes": "Unified flagship (Pro & Coding/Planning): complex reasoning, single-file apps, 3D simulations, Open Code & Claude Code (262K ctx, 8K agent / 16K chat think cap), power-tool orchestration, native BF16 Vision QA, and warm-stay non-thinking chat (~37 tok/s)"
     },
     {
       "id": "qwen3.5-4b",

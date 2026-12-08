@@ -22,8 +22,7 @@ flowchart TD
 
     subgraph GPU["Single-Slot 12 GB GPU Pool (Swap-Guarded)"]
         Gemma["⚡⚡ Flash GPU: gemma-4-12b-it-qat (192K, Vision + Opt-In Think)"]
-        Qwen38["💻 Coding/Planning: qwen3.8-27b-gsq-rco IQ3_S (64K, 16K Think)"]
-        Qwen36["🧠 Pro: qwen3.6-35b-a3b MoE (256K, 45–50 tok/s, Tools & Overflow)"]
+        Qwen4["🧠 Pro / 💻 Coding: qwen4-35b-a3b UD-Q4_K_XL + mmproj-BF16 (262K, q8_0 KV, ~37 tok/s)"]
         NorthCUA["🖥️ Computer Use: northcua-nano 9B (128K, GUI & Browser)"]
         Coder3D["🧊 3D Coder: qwen3.5-4b-3d-coder (Three.js / WebGL)"]
         Comfy["🎨 ComfyUI (:8188): Qwen-Image-2.1 int8"]
@@ -63,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 |---|---|
 | *(default Core)* | Zero-dep Router (`:4000`), LM Studio presets, Open WebUI (`:8282`), HTML Server (`:4001`), Token Ledger, unit test suite |
 | `-WithPowerTools` | `Simple Deck` & `Advanced Deck` (`.pptx`), Deep Research, Live Market & Finance, Smart Visuals, YouTube Transcript, Word/PDF Export, Google Workspace, Adaptive Memory |
-| `-WithCodingAgents` | Open Terminal (`:8940`), OpenCode & Claude Code configs (`128K` context + `Pro` `256K` overflow), `claude-local`, `scene3d` & `pptx_studio` MCPs |
+| `-WithCodingAgents` | Open Terminal (`:8940`), OpenCode & Claude Code configs (`Qwen4-35B-A3B` `262K` native ctx, `8K` per-turn think cap, native BF16 vision), `claude-local`, `scene3d` & `pptx_studio` MCPs |
 | `-WithComputerUse` | Playwright MCP (`:8931`/`:8932`) + keep-alive, NorthCUA Windows desktop & browser harness presets (`:8933`) |
 | `-WithImages` | ComfyUI launcher, `extra_model_paths.yaml`, Qwen-Image-2.1 prompt enhancer |
 | `-WithVoice` | Podcast & Story Voice-Cloning Studio (`:8945`, Qwen3-TTS 1.7B + Chatterbox Multilingual + `-16 LUFS` MP3 mastering) |
@@ -88,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File %USERPROFILE%\.lmstudio\scripts\start-l
 ## What It Can Do
 
 - **Dynamic Zero-Hardcoding Semantic Tool Routing (`50/50` benchmarked on `qwen3.5-4b`):** Automatically discovers Open WebUI custom tools and their docstrings at runtime (with `0/14` negative false positives and `3/3` on unseen tools) and shares the cached decision across `/route-check`, `decide()`, live web filtering, thinking budgets, and tool trimming.
-- **2-Axis Smart Coding Router + Native OpenCode Dispatch:** Short snippets stay fast on Gemma 4 GPU; single-file logic/UI apps go to **Qwen3.8 27B (`IQ3_S`)** with `16K` `<think>`; 3D/physics simulations go to **Qwen3.6 35B-A3B (`MoE`)**; multi-file repos and test-verified builds automatically dispatch to **🧑‍💻 Open Code** via `/route-check`.
+- **2-Axis Smart Coding Router + Smart Warm-Stay + Native OpenCode Dispatch:** Short coding Q&A and everyday `Smart` turns stay fast on warm non-thinking **Qwen4 35B-A3B** (zero VRAM swap) or **Gemma 4 12B** on cold GPU; single-file logic/UI apps, complex reasoning, and 3D/physics simulations run on **Qwen4 35B-A3B (`UD-Q4_K_XL` + `mmproj-BF16`, `262K` ctx, `q8_0` KV)** with `16K` `<think>`; multi-file repos and test-verified builds automatically dispatch to **🧑‍💻 Open Code** (`262K` ctx, `8K` per-turn think cap) via `/route-check`.
 - **Up-to-Date Live Web Search & Weather (`50/50` benchmarked on `qwen3.5-4b`):** Triggers automatically for news, local events, schedules, prices, and fast-moving AI/software/hardware comparisons while keeping timeless science/CS theory offline. Renders verified news photos, clickable favicon citations, and 7-day **Open-Meteo** weather cards in Open WebUI.
 - **HTML App Server + Headless Chromium Self-Repair:** Complete HTML/JS outputs save automatically to `:4001`, run through `html_check.js` in headless Chromium, auto-repair JS/overlay errors in 1 surgical `SEARCH/REPLACE` pass, and use surgical diff patches for follow-ups.
 - **Computer Use (`NorthCUA-Nano 9B`):** Persistent Playwright browser control (`:8931`/`:8932` with page compression) and native Windows 11 desktop automation (`:8933`) guarded by an on-screen Allow/Deny popup, capture-excluded border HUD, and hardware `STOP` / `F8` emergency stop.
@@ -103,9 +102,8 @@ powershell -ExecutionPolicy Bypass -File %USERPROFILE%\.lmstudio\scripts\start-l
 |---|---|---|---|---|---|
 | `background` | `lfm3-1.7b` | `Q8_0` | CPU (always loaded) | 16K | Titles, tags, Open WebUI housekeeping, 2-axis coding classifier |
 | `flash` / semantic | `qwen3.5-4b` | `UD-Q4_K_XL` | CPU (always loaded) | 32K | Semantic tool router (`50/50`), web classifier (`50/50`), CPU chat fallback, memory |
-| `fast` | `gemma-4-12b-it-qat` | Unsloth `UD-Q4_K_XL` + `F32` `mmproj` | Full GPU (~53–55 tok/s) | 192K | Everyday chat, vision, Vision QA, web-grounded answers, opt-in thinking |
-| `think` / `code` | `qwen3.8-27b-gsq-rco` | ISTA-DASLab `IQ3_S` | Hybrid GPU/CPU (~12.3 tok/s) | 64K | Single-file apps, logic, Open Code & Claude Code primary coder |
-| `deep` / `pro` | `qwen3.6-35b-a3b` | Unsloth `UD-Q4_K_S` (MoE) | Hybrid GPU/CPU (~45–50 tok/s) | 256K | Complex reasoning, 3D simulations, power tools, `>45K`/`>64K` overflow |
+| `fast` | `gemma-4-12b-it-qat` | Unsloth `UD-Q4_K_XL` + `F32` `mmproj` | Full GPU (~53–55 tok/s) | 192K | Everyday chat (cold GPU / explicit `fast`), vision, image-gen tools, web-grounded answers, opt-in thinking |
+| `deep` / `pro` / `think` / `code` | `qwen4-35b-a3b` | Unsloth `UD-Q4_K_XL` + `mmproj-BF16` (`q8_0` KV) | Hybrid GPU/CPU MoE (~37 tok/s) | 262K | Unified flagship: complex reasoning, single-file apps, 3D simulations, Open Code & Claude Code (`8K` agent / `16K` chat think), power tools, no-swap Vision QA & warm-stay non-thinking chat |
 | `screen` | `northcua-nano` | `Q4_K_S` (9B VLM) | GPU (~73 tok/s) | 128K | Browser Use (`:8931`/`:8932`) & Desktop Use (`:8933`) |
 | `3d` | `qwen3.5-4b-3d-coder` | `Q8_0` | GPU | 128K | Dedicated Three.js / WebGL scenes (`3d` tier & `scene3d` MCP) |
 | `image` | `Qwen-Image-2.1` | `int8` (ComfyUI) | GPU | — | Local image generation & conversational/reference photo editing |

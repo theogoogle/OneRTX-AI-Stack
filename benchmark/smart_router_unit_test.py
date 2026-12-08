@@ -901,6 +901,135 @@ def test_warm_stay_qwen4_and_vision_qa_budget():
     assert captured[-1][:5] == ("deep", router.MODELS["deep"], True, router.VISION_QA_THINK_BUDGET, False), captured[-1]
 
 
+def test_wave1_warm_stay_concurrency_and_guard():
+    """Wave 1 invariants: warm-stay with OWUI image tools + vision thinking + personal-tools guard, image/OCR regexes, deadlock-free GPU state machine, route_check tool_ids, local_guard Sec-Fetch-Site."""
+    import threading
+    import time
+    from unittest.mock import patch
+    import local_guard
+
+    # 1. Warm-stay works WITH Open WebUI generate_image/edit_image attached, promotes analytical vision -> deep,
+    #    and preserves personal tools when PERSONAL_OWUI_TOOLS_RE matches.
+    ow_tools = [
+        {"type": "function", "function": {"name": "generate_image"}},
+        {"type": "function", "function": {"name": "edit_image"}},
+        {"type": "function", "function": {"name": "get_current_timestamp"}},
+        {"type": "function", "function": {"name": "calculate_timestamp"}},
+        {"type": "function", "function": {"name": "add_memory"}},
+    ]
+    warm_models = {router.MODELS["deep"]: "loaded", router.MODELS["fast"]: "not-loaded"}
+    captured = []
+
+    class _SpyHandler(router.Handler):
+        def __init__(self):
+            self.headers = {"User-Agent": "Python/3.12 aiohttp/3.12"}
+            self._sse_started = False
+        def _is_openwebui_stream(self, door, body):
+            return True
+        def _dispatch(self, path, door, body, tier, model, thinking, budget, models, entry):
+            captured.append((tier, model, thinking, budget, entry.get("swap"), entry.get("_owui_selected_model")))
+
+    with patch.object(router, "decide", return_value=("fast", "LFM said 'fast'", False)), \
+         patch.object(router, "lmstudio_models", return_value=warm_models), \
+         patch.object(router, "add_live_info", return_value=None), \
+         patch.object(router, "gpu_busy_with", return_value=None), \
+         patch.object(router.comfy_images, "status", return_value=(False, 0)), \
+         patch.object(router.voice_tts, "status", return_value=(None, 0)):
+        # Plain everyday question with OWUI tools -> stays warm on Qwen 4 non-thinking + warm-qwen4 badge
+        _SpyHandler()._route("/v1/chat/completions", "openai", {
+            "model": "auto", "stream": True, "tools": ow_tools,
+            "messages": [{"role": "user", "content": "What is the capital of Portugal?"}],
+        })
+        assert captured[-1] == ("fast", router.MODELS["deep"], False, None, False, "warm-qwen4"), captured[-1]
+
+        # Uploaded image + analytical vision -> promotes to deep (thinking=True, DEEP_BUDGET)
+        img_msg = [{"type": "text", "text": "Analyze this diagram and solve the equation carefully"},
+                   {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        _SpyHandler()._route("/v1/chat/completions", "openai", {
+            "model": "auto", "stream": True, "tools": ow_tools,
+            "messages": [{"role": "user", "content": img_msg}],
+        })
+        assert captured[-1] == ("deep", router.MODELS["deep"], True, router.DEEP_BUDGET, False, "deep"), captured[-1]
+
+        # Personal tool request with think keyword -> stays fast non-thinking so personal tools are not dropped
+        _SpyHandler()._route("/v1/chat/completions", "openai", {
+            "model": "auto", "stream": True, "tools": ow_tools,
+            "messages": [{"role": "user", "content": "Think carefully and save to my memory that I prefer metric units"}],
+        })
+        assert captured[-1][:4] == ("fast", router.MODELS["deep"], False, None), captured[-1]
+
+    # 2. Image generation art verbs & OCR extraction guard
+    assert router.has_image_gen_intent({"messages": [{"role": "user", "content": "draw a cyberpunk cat"}]})
+    assert router.has_image_gen_intent({"messages": [{"role": "user", "content": "dessine-moi un chat cyberpunk"}]})
+    assert not router.has_image_gen_intent({"messages": [{"role": "user", "content": "what conclusion can we draw from this?"}]})
+    ocr_body = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "convert this table to markdown"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]}]}
+    assert not router.has_image_gen_intent(ocr_body), "OCR markdown conversion must not route to edit_image"
+
+    # 3. route_check skips OpenCode for server:* MCP, advanced_deck, family_table, and image_generation
+    for extra in (
+        {"tool_ids": ["server:mcp:desktop_use"]},
+        {"tool_ids": ["advanced_deck"]},
+        {"tool_ids": ["family_table"]},
+        {"features": {"image_generation": True}},
+    ):
+        rc = router.route_check({"messages": [{"role": "user", "content": "Build a multi-file Python CLI with pytest"}], **extra})
+        assert rc.get("dispatch") == "chat", f"Expected chat skip for {extra}, got {rc}"
+
+    # 4. Single-Condition GPU state machine: NorthCUA re-entrancy + image_busy visibility + CPU non-blocking
+    with patch.object(router.comfy_images, "status", return_value=(False, 0)), \
+         patch.object(router.voice_tts, "status", return_value=(None, 0)), \
+         patch.object(router.comfy_images, "vram_free_mb", return_value=11000):
+        # Re-entrant same-model slot while another thread waits for image_slot must NOT deadlock
+        reentrant_ok = []
+        image_entered = threading.Event()
+        with router.gpu_llm_slot("northcua-nano", timeout=5.0):
+            def _run_img():
+                with router.image_slot(timeout=5.0):
+                    image_entered.set()
+            t_img = threading.Thread(target=_run_img)
+            t_img.start()
+            time.sleep(0.05)
+            # Nested local-screen call while image_slot is waiting must enter immediately without deadlock
+            with router.gpu_llm_slot("northcua-nano", timeout=2.0):
+                reentrant_ok.append(True)
+            assert reentrant_ok == [True]
+        t_img.join(timeout=3.0)
+        assert image_entered.is_set(), "image_slot did not acquire after gpu_llm_slot exited"
+
+        # While image_slot holds GPU, gpu_busy_with reports qwen-image-2.1 and cpu_slot does NOT block
+        with router.image_slot(timeout=5.0):
+            assert router.gpu_busy_with(router.MODELS["deep"]) == "qwen-image-2.1"
+            with router.cpu_slot():
+                assert router._cpu_inflight == 1
+        assert router.gpu_busy_with(router.MODELS["deep"]) is None
+
+    # 5. local_guard Sec-Fetch-Site rules (Origin is None gated + block_cross_site + allow_cross_site_nav)
+    assert local_guard.refuse_reason({"Host": "127.0.0.1:4000", "Sec-Fetch-Site": "cross-site"}) is not None
+    assert local_guard.refuse_reason({"Host": "127.0.0.1:4000", "Origin": "http://127.0.0.1:8282", "Sec-Fetch-Site": "cross-site"}) is None
+    assert local_guard.refuse_reason({"Host": "127.0.0.1:4001", "Sec-Fetch-Site": "cross-site"}, block_cross_site=False) is None
+    assert local_guard.refuse_reason(
+        {"Host": "127.0.0.1:8945", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
+        allow_cross_site_nav=True,
+    ) is None
+
+    # 6. openai_to_anthropic handles None params & string image_url
+    a_req = router.openai_to_anthropic({
+        "model": "deep", "temperature": None, "stop": None,
+        "messages": [
+            {"role": "system", "content": None},
+            {"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": "data:image/png;base64,AAAA"},
+            ]},
+        ],
+    }, router.MODELS["deep"], 4096)
+    assert "temperature" not in a_req and "stop_sequences" not in a_req
+    assert a_req["messages"][0]["content"][1]["type"] == "image"
+
+
 def main():
     tests = [
         test_openai_to_anthropic_tools_roundtrip,
@@ -918,6 +1047,7 @@ def main():
         test_coding_agent_tools_never_stripped_by_custom_tool_router,
         test_deep_budget_16k_and_buffered_tool_toks_guard,
         test_warm_stay_qwen4_and_vision_qa_budget,
+        test_wave1_warm_stay_concurrency_and_guard,
     ]
     for fn in tests:
         fn()
