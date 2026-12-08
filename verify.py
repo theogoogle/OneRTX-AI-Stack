@@ -67,13 +67,13 @@ def make_mock_lmstudio():
 
             if rf_name == "unified_route":
                 if "email" in low or "gmail" in low:
-                    content = json.dumps({"tools": ["search_emails"], "route": "deep", "web": False, "weather": False, "place": "", "query": ""})
+                    content = json.dumps({"tools": ["search_emails"], "route": "deep", "web": False, "weather": False})
                 elif "multi-file" in low or "pytest" in low:
-                    content = json.dumps({"tools": [], "route": "code_opencode", "web": False, "weather": False, "place": "", "query": ""})
+                    content = json.dumps({"tools": [], "route": "code_opencode", "web": False, "weather": False})
                 elif "python" in low or "cli" in low:
-                    content = json.dumps({"tools": [], "route": "code_chat", "web": False, "weather": False, "place": "", "query": ""})
+                    content = json.dumps({"tools": [], "route": "code_chat", "web": False, "weather": False})
                 else:
-                    content = json.dumps({"tools": [], "route": "fast", "web": False, "weather": False, "place": "", "query": ""})
+                    content = json.dumps({"tools": [], "route": "fast", "web": False, "weather": False})
             elif rf_name == "semantic_route":
                 if "email" in low or "gmail" in low:
                     content = json.dumps({"tools": ["search_emails"], "tier": "deep"})

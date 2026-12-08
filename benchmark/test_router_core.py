@@ -846,12 +846,16 @@ class TestWave61HardeningContracts(unittest.TestCase):
             self.assertEqual(t2, "fast")
             self.assertIn("backstop", w3.get("web", ""))
 
-        # One-off bad JSON (ValueError) must NOT trigger the global 15s cooldown for other requests
+        # One-off bad JSON (ValueError) caches ONLY for that same prompt (1 call/turn) without tripping global cooldown
         clear_router_caches(router)
-        with patch.object(router, "_lmstudio_chat_call", side_effect=ValueError("bad json")):
-            u_bad = router.classify_unified(recency_body, include_tools=False)
-            self.assertEqual(u_bad["source"], "unavailable:ValueError")
+        with patch.object(router, "_lmstudio_chat_call", side_effect=ValueError("bad json")) as m_bad:
+            u_bad1 = router.classify_unified(recency_body, include_tools=False)
+            u_bad2 = router.classify_unified(recency_body, include_tools=False)
+            self.assertEqual((u_bad1["source"], u_bad2["source"]), ("unavailable:ValueError", "unavailable:ValueError"))
+            self.assertEqual(m_bad.call_count, 1)
             self.assertEqual(router._unified_unhealthy[0], 0.0)
+            router.classify_unified(plain_body, include_tools=False)
+            self.assertEqual(m_bad.call_count, 2, "Different prompt must still call classifier after one-off ValueError")
 
 
 if __name__ == "__main__":

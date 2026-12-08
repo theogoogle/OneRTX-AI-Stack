@@ -151,9 +151,24 @@ QUESTION = re.compile(
     r"find(?:\s+me)?|share|summari[sz]e|update\s+me|je\s+voudrais|j'aimerais|donne[- ]moi|dis[- ]moi|montre[- ]moi)\b",
     re.I,
 )
-WEATHER_WORDS = re.compile(r"\b(weather|forecast|rain(ing|y)?|snow(ing)?|sunny|cold|hot|warm|windy|temperature|umbrella)\b",
+WEATHER_WORDS = re.compile(r"\b(weather|forecast|rain(ing|y)?|snow(ing)?|sunny|cold|hot|warm|windy|temperature|umbrella|m[eé]t[eé]o|temps)\b",
                            re.I)
-PLACE_AFTER_IN = re.compile(r"\b(?:in|for|at) ((?:[A-Z][\w'-]+)(?: [A-Z][\w'-]+)*)")
+PLACE_AFTER_IN = re.compile(r"\b(?:in|for|at|about|à|pour|sur)\s+((?:[A-ZÀ-ÖØ-Þ][\w'-]+)(?:\s+[A-ZÀ-ÖØ-Þ][\w'-]+)*)")
+_PLACE_BEFORE_WEATHER_RE = re.compile(
+    r"\b([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'-]+(?:\s+[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'-]+)*)\s+(?:weather|forecast|m[eé]t[eé]o|temperature)\b"
+)
+_NON_PLACE_WORDS = frozenset({"What", "Which", "Where", "When", "How", "Today", "Tomorrow", "Tonight", "This", "Next", "The", "Quel", "Quelle", "Demain"})
+
+
+def extract_weather_place(text, prior=""):
+    """Zero-ms weather location extractor from current request or prior weather turn."""
+    for src in (text or "", prior or ""):
+        for rx in (PLACE_AFTER_IN, _PLACE_BEFORE_WEATHER_RE):
+            for m in rx.finditer(src):
+                cand = m.group(1).strip()
+                if cand and cand.split()[0] not in _NON_PLACE_WORDS:
+                    return cand
+    return ""
 NEWS_INTENT_RE = re.compile(
     r"\b(news|headlines?|breaking|actualit[ée]s?|derni[èe]res?\s+nouvelles?|nouveaut[ée]s?|lancements?|"
     r"latest\s+(?:ai|ia|tech|models?|launches?|releases?|updates?|developments?)|this\s+week\s+in)\b",

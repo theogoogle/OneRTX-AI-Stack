@@ -438,7 +438,8 @@ def classify_unified(body, allow_fallback_catalog=False, extra_catalog=None, inc
         hit = _unified_route_cache.get(ckey)
         if hit and time.time() - hit[0] < ROUTE_CACHE_TTL_S:
             _unified_route_cache.move_to_end(ckey)
-            return {**hit[1], "source": "cache"}
+            src = hit[1].get("source", "")
+            return {**hit[1], "source": src if str(src).startswith("unavailable:") else "cache"}
         if time.monotonic() < _unified_unhealthy[0]:
             return {**default_empty, "ms": 0, "source": f"unavailable:{_unified_unhealthy[1] or 'cooldown'}"}
 
@@ -453,11 +454,15 @@ def classify_unified(body, allow_fallback_catalog=False, extra_catalog=None, inc
         ms = int((time.time() - t0) * 1000)
     except Exception as e:
         err_name = e.__class__.__name__
-        if isinstance(e, (TimeoutError, OSError, http.client.HTTPException)):
-            with _lock:
+        fail_res = {**default_empty, "ms": int((time.time() - t0) * 1000), "source": f"unavailable:{err_name}"}
+        with _lock:
+            if isinstance(e, (TimeoutError, OSError, http.client.HTTPException)):
                 _unified_unhealthy[0] = time.monotonic() + UNIFIED_FAIL_COOLDOWN_S
                 _unified_unhealthy[1] = err_name
-        return {**default_empty, "ms": int((time.time() - t0) * 1000), "source": f"unavailable:{err_name}"}
+            else:
+                _unified_route_cache[ckey] = (time.time() - ROUTE_CACHE_TTL_S + UNIFIED_FAIL_COOLDOWN_S, dict(fail_res))
+                _unified_route_cache.move_to_end(ckey)
+        return fail_res
 
     result = postprocess_unified_route(out, txt, snip, msgs, avail_names, t_names, prior, ms, write_query)
     with _lock:
@@ -613,8 +618,8 @@ def add_live_info(body, door, tier, reason, model=None, models=None, on_status=N
             ):
                 d["web"], d["backstop"] = True, not force
             if d["web"] and not d["weather"] and web_search.WEATHER_WORDS.search(text):
-                place = d.get("place") or (web_search.PLACE_AFTER_IN.search(text) or [None, None])[1]
-                if place or "weather" in text.lower() or "forecast" in text.lower():
+                place = d.get("place") or web_search.extract_weather_place(text, prev)
+                if place or "weather" in text.lower() or "forecast" in text.lower() or "météo" in text.lower():
                     d["weather"], d["place"] = True, place or ""
             if err_reason and not d["web"]:
                 return {"web": f"decision failed: {err_reason}"}

@@ -760,7 +760,7 @@ def _filter_tools(body, entry, keep_fn):
 
 
 def build_unified_route_request(t_names, cat_txt, rec_tup, prior, snip, today_str):
-    """Build the strict JSON-schema request body for the unified 5-way CPU router."""
+    """Build the 4-key flat-boolean JSON-schema request for the unified 5-way CPU router."""
     tools_prop = (
         {"type": "array", "items": {"type": "string", "enum": t_names}}
         if t_names
@@ -775,7 +775,7 @@ def build_unified_route_request(t_names, cat_txt, rec_tup, prior, snip, today_st
     user_parts.append(f"REQUEST:\n<<<\n{snip}\n>>>")
     return {
         "temperature": 0,
-        "max_tokens": 160,
+        "max_tokens": 80,
         "reasoning_effort": "none",
         "response_format": {
             "type": "json_schema",
@@ -789,10 +789,8 @@ def build_unified_route_request(t_names, cat_txt, rec_tup, prior, snip, today_st
                         "route": {"type": "string", "enum": ["fast", "deep", "code_quick", "code_chat", "code_opencode"]},
                         "web": {"type": "boolean"},
                         "weather": {"type": "boolean"},
-                        "place": {"type": "string"},
-                        "query": {"type": "string"},
                     },
-                    "required": ["tools", "route", "web", "weather", "place", "query"],
+                    "required": ["tools", "route", "web", "weather"],
                     "additionalProperties": False,
                 },
             },
@@ -814,8 +812,13 @@ def postprocess_unified_route(out, txt, snip, msgs, avail_names, t_names, prior,
 
     raw_route = out.get("route")
     route = raw_route if raw_route in ("fast", "deep", "code_quick", "code_chat", "code_opencode") else "fast"
-    web = bool(out.get("web"))
-    weather = bool(out.get("weather"))
+    raw_web = out.get("web")
+    if isinstance(raw_web, str):
+        weather = raw_web == "weather"
+        web = raw_web in ("search", "weather")
+    else:
+        web = bool(raw_web)
+        weather = bool(out.get("weather"))
     place = str(out.get("place") or "").strip()
     query = str(out.get("query") or "").strip()
     if weather:
@@ -825,8 +828,11 @@ def postprocess_unified_route(out, txt, snip, msgs, avail_names, t_names, prior,
         route, tier, shape, domain = "deep", "deep", "chat", ""
         if not (set(expanded_tools) & SLIDES_TOOLS):
             web, weather, place, query = False, False, "", ""
-        elif query:
-            query = _clean_query_noise(query)
+        else:
+            if web and not weather and not query:
+                query = write_query_fn(FLASH_MODEL, snip, prior, for_slides=True) or snip[:120]
+            if query:
+                query = _clean_query_noise(query)
     else:
         has_pasted_code = any(b.count("\n") >= 4 for b in CODE_FENCE.findall(txt))
         is_3d_sim = bool(THREED_WORDS.search(snip) or SIM_3D_WORDS.search(snip))
@@ -880,6 +886,8 @@ def postprocess_unified_route(out, txt, snip, msgs, avail_names, t_names, prior,
                 or (web_search.STRONG_RECENCY_RE.search(snip) and not is_math)
             ):
                 web = True
+            if weather and not place:
+                place = web_search.extract_weather_place(snip, prior)
             if web and not weather and not query:
                 query = write_query_fn(FLASH_MODEL, snip, prior, for_slides=False) or snip[:120]
             if query:

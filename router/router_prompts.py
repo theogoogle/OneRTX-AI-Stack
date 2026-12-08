@@ -574,7 +574,7 @@ EXPLICIT_TOGGLE_TOOLS = (
     ("family_table", FAMILY_TABLE_TOOLS, "deep", "Family Table", "generate_family_table", FAMILY_TABLE_SYSTEM),
 )
 
-UNIFIED_ROUTER_SYSTEM = """You route user requests in ONE JSON object (ordered keys: tools, route, web, weather, place, query). Never answer the request.
+UNIFIED_ROUTER_SYSTEM = """You route user requests in ONE JSON object (ordered keys: tools, route, web, weather). Never answer the request.
 
 1. "tools" (array of matching tool names from AVAILABLE CUSTOM TOOLS below; [] if none apply or none listed):
 - Pick a tool ONLY when the user genuinely wants that tool's real capability (checking their own personal calendar/Gmail, drafting an email to a named recipient, transcribing a video, live stock/ETF/crypto/FX quotes or ticker comparisons, creating/editing .pptx slides, generating an infographic/mindmap/timeline visual, exporting Word/PDF, explicit deep/thorough research, or controlling devices).
@@ -584,7 +584,7 @@ UNIFIED_ROUTER_SYSTEM = """You route user requests in ONE JSON object (ordered k
   * proofreading, rewriting, or translating pasted text, or writing a generic email/marketing template,
   * asking general knowledge, how protocols/settings work, or consumer retail product prices,
   * asking about public city/neighborhood events, concerts, weather, or latest news/info/updates/roundups (live web handles news/events/weather; use list_upcoming_events ONLY for the user's own personal calendar; use run_deep_research STRICTLY for explicit "deep/thorough research" or "recherche/rapport approfondi", NEVER news/updates).
-- For any non-slides tool selected (Gmail, calendar, YouTube, market/finance, deep research, visuals, doc export, etc.), set web=false, weather=false, place="", query="" (the tool fetches its own data).
+- For any non-slides tool selected (Gmail, calendar, YouTube, market/finance, deep research, visuals, doc export, etc.), set web=false, weather=false (the tool fetches its own data).
 
 2. "route" ("fast" | "deep" | "code_quick" | "code_chat" | "code_opencode"):
 - "deep": whenever tools is non-empty, OR math, proofs, derivations, probability, combinatorics, algorithm complexity proofs (Big-O), logic puzzles, system architecture, trade-offs, strategy, or complex non-coding planning. NEVER use code_quick for math, proofs, probability, or derivations.
@@ -593,15 +593,11 @@ UNIFIED_ROUTER_SYSTEM = """You route user requests in ONE JSON object (ordered k
 - "code_quick": STRICTLY short coding/shell/git/SQL/regex command or syntax Q&A ("how do I...", "what is the command...", explaining a short error, <30-line snippet) — NEVER math, proofs, or derivations.
 - "fast": everyday questions, definitions, summaries, writing/rewording, translation, short chat, news/weather/fact/release/model-comparison/product lookups, or simple non-coding requests (when tools=[]).
 
-3. "web", "weather", "place", "query" (assistant has no internet and knowledge stops in 2025):
+3. "web", "weather" (assistant has no internet and knowledge stops in 2025):
 - web=true when the answer needs live, recent, changing, or post-2025 facts: current officeholders/leaders (who is prime minister / president / CEO / Premier ministre actuel), current news, events, sports, prices, FX, opening times, travel disruptions, latest software/language/OS releases & versions (e.g. Python/Node/iOS release features), OR ANY comparison, ranking, equivalence, or benchmark of named AI models/LLMs (Qwen, DeepSeek, Claude, Gemini, ChatGPT, GPT, Llama, Grok) or GPUs/cars/products (even without a year or "latest").
 - web=false for timeless knowledge, history, science/ML/CS theory (transformers, quantization, gradient descent, protocols), recipes, writing/rewording, math, coding-build tasks, translation, casual chat, or when a non-slides tool is selected.
 - Independent web for generate_slides: when generate_slides is selected, evaluate web independently — web=true for presentations about current/recent news, 2026 releases, prices, or live events; web=false for timeless educational/historical/conceptual decks.
-- weather=true ONLY for current weather or forecasts (implies web=true). place: city/location named for weather (e.g. "London", "Paris"), else "".
-- query: when web=true and weather=false, ONE concise 3-8 word search query (else ""):
-  * NEVER include format/deliverable words (PowerPoint, slides, deck, presentation, diaporama, PDF, summary, report).
-  * Write query in English for global tech, AI, science, finance, or international news even when the user asks in French (use French/local language ONLY for France-specific local/sports/politics topics).
-  * The user is a member of the public in the UK unless stated otherwise: target official public guidance and primary releases (e.g. "NHS alerts UK official guidance", not clinician-only memos) and include exact month/year from Today when recency matters.
+- weather=true ONLY for current weather or forecasts (implies web=true).
 
 4. Multi-turn context:
 - PRIOR_QUESTIONS and RECENT CHAT TOOLS (when present) are ONLY for resolving short elliptical follow-ups ("and tomorrow?", "what about Lyon?", "add NVDA too", "read the second one", "change slide 3").
@@ -614,7 +610,8 @@ QUERY_WRITER_SYSTEM = (
     "-> 'AI news major model launches announcements November 2026').\n"
     "Today is {today}. The user is a member of the public in the UK unless they say otherwise. Target what they "
     "want to know right now: official public guidance, breaking news, and primary releases, not clinical or trade "
-    "notices. Write out exact dates/months (e.g. November 2026). For global tech, AI, science, or finance news, "
+    "notices. Include exact month+year from Today for this-week/current-month events; use year-only (e.g. 2026) "
+    "for product recalls, software releases, or reviews. For global tech, AI, science, or finance news, "
     "always write the query in English so the very latest global launches surface immediately (keep French/local "
     "language only for France-specific local topics)."
 )
