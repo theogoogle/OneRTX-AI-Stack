@@ -73,37 +73,6 @@ async def _upload_file(raw_bytes: bytes, filename: str, content_type: str, reque
     return str(out_p), None
 
 
-def _resolve_synth_model(model_info: Any = None, metadata: Optional[dict] = None) -> str:
-    candidates: list[str] = []
-    if isinstance(model_info, str):
-        candidates.append(model_info)
-    elif isinstance(model_info, dict):
-        for k in ("id", "base_model_id", "model", "name"):
-            v = model_info.get(k)
-            if isinstance(v, str) and v.strip():
-                candidates.append(v)
-        info = model_info.get("info")
-        if isinstance(info, dict):
-            for k in ("id", "base_model_id", "name"):
-                v = info.get(k)
-                if isinstance(v, str) and v.strip():
-                    candidates.append(v)
-    if isinstance(metadata, dict):
-        for k in ("model_id", "model"):
-            v = metadata.get(k)
-            if isinstance(v, str) and v.strip():
-                candidates.append(v)
-            elif isinstance(v, dict) and isinstance(v.get("id"), str):
-                candidates.append(v["id"])
-    for raw in candidates:
-        mid = raw.strip().lower()
-        if mid.startswith("local-"):
-            mid = mid[6:]
-        if mid in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") or "qwen 4" in mid:
-            return "qwen4"
-    return "deep"
-
-
 class Tools:
     class Valves(BaseModel):
         emit_status: bool = Field(default=True, description="Show progress pills while generating infographics or mind maps.")
@@ -126,8 +95,6 @@ class Tools:
         __event_emitter__=None,
         __user__: Optional[dict] = None,
         __request__=None,
-        __model__: Any = None,
-        __metadata__: Optional[dict] = None,
     ) -> str:
         """
         Generate a publication-grade high-DPI infographic, mind map (PNG + vector SVG), or timeline diagram from a topic or pasted notes.
@@ -142,9 +109,7 @@ class Tools:
             return "[TOOL_RESULT]\nSmart Visuals renderer missing."
 
         vt = visual_type if visual_type in ("auto", "infographic", "mindmap", "timeline") else "auto"
-        synth_model = _resolve_synth_model(__model__, __metadata__)
-        model_label = "Qwen 4" if synth_model == "qwen4" else "Pro"
-        await self._emit(__event_emitter__, f"🎨 Designing Smart Visual layout on {model_label}…", done=False)
+        await self._emit(__event_emitter__, "🎨 Designing Smart Visual layout on Pro…", done=False)
         py312 = _find_system_python312()
 
         def _run() -> dict[str, Any]:
@@ -156,7 +121,7 @@ class Tools:
                     "--type", vt,
                     "--language", language or "auto",
                     "--out-dir", str(tdp),
-                    "--model", synth_model,
+                    "--model", "deep",
                 ]
                 res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=320, creationflags=NO_WINDOW)
                 raw = (res.stdout or res.stderr).strip()

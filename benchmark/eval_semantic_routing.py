@@ -1170,7 +1170,7 @@ def call_router_web_decision(body: dict, for_slides: bool = False) -> dict:
         if isinstance(res, dict) and ("web" in res or "weather" in res):
             return _normalize_web_dict(res)
 
-    return _normalize_web_dict(web_search.decide(router.web_json, prompt, prev, force=False))
+    raise RuntimeError("router.classify_unified not available for web decision")
 
 
 def is_coding_web_skipped(body: dict, tier: str, reason: str) -> bool:

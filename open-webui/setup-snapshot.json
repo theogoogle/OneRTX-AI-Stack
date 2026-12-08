@@ -343,25 +343,6 @@
       "is_active": 1
     },
     {
-      "id": "local-qwen4",
-      "base_model_id": null,
-      "name": "local-qwen4",
-      "params": {},
-      "meta": {
-        "profile_image_url": null,
-        "background_image_url": null,
-        "description": "Alias for Qwen 4 Trial (hidden)",
-        "i18n": null,
-        "capabilities": null,
-        "knowledge": null,
-        "subagents": null,
-        "voice": null,
-        "voice_avatar": null,
-        "hidden": true
-      },
-      "is_active": 1
-    },
-    {
       "id": "local-screen",
       "base_model_id": null,
       "name": "local-screen",
@@ -529,72 +510,6 @@
         "voice": null,
         "voice_avatar": null,
         "hidden": true
-      },
-      "is_active": 1
-    },
-    {
-      "id": "qwen3.6-35b-a3b",
-      "base_model_id": null,
-      "name": "Qwen 3.6 35B (retired)",
-      "params": {},
-      "meta": {
-        "profile_image_url": null,
-        "background_image_url": null,
-        "description": "Retired; redirects to Pro (Qwen 4 35B-A3B)",
-        "i18n": null,
-        "capabilities": null,
-        "knowledge": null,
-        "subagents": null,
-        "voice": null,
-        "voice_avatar": null,
-        "hidden": true
-      },
-      "is_active": 1
-    },
-    {
-      "id": "qwen3.8-27b-gsq-rco",
-      "base_model_id": null,
-      "name": "Qwen 3.8 27B (retired)",
-      "params": {},
-      "meta": {
-        "profile_image_url": null,
-        "background_image_url": null,
-        "description": "Retired; redirects to Coding / Planning (Qwen 4)",
-        "i18n": null,
-        "capabilities": null,
-        "knowledge": null,
-        "subagents": null,
-        "voice": null,
-        "voice_avatar": null,
-        "hidden": true
-      },
-      "is_active": 1
-    },
-    {
-      "id": "qwen4",
-      "base_model_id": null,
-      "name": "🧠 Pro (Qwen 4 alias)",
-      "params": {},
-      "meta": {
-        "profile_image_url": null,
-        "background_image_url": null,
-        "description": "Hidden compatibility alias for Pro (Qwen 4 35B-A3B)",
-        "i18n": null,
-        "capabilities": null,
-        "knowledge": null,
-        "subagents": null,
-        "voice": null,
-        "voice_avatar": null,
-        "hidden": true,
-        "toolIds": [
-          "generate_slides",
-          "google_workspace",
-          "youtube_transcript",
-          "export_document",
-          "deep_research",
-          "smart_visuals",
-          "market_finance"
-        ]
       },
       "is_active": 1
     },

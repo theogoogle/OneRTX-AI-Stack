@@ -19,8 +19,10 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("adaptive_memory")
 
 _SECRET_RE = re.compile(
-    r"(?i)(?:sk-[A-Za-z0-9]{16,}|tvly-[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|AIza[0-9A-Za-z_-]{20,}|"
-    r"GB\d{2}[A-Z]{4}\d{14}|\bpassword\s*[:=]\s*\S+|\bapi[_ ]?key\s*[:=]\s*\S+)"
+    r"(?i)(?:sk-[A-Za-z0-9]{16,}|tvly-[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{10,}|"
+    r"GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|GB\d{2}[A-Z]{4}\d{14}|"
+    r"\bBearer\s+[A-Za-z0-9._-]{16,}|BEGIN\s+[A-Z ]*PRIVATE\s+KEY|"
+    r"\bpassword\s*[:=]\s*\S+|\bapi[_ ]?key\s*[:=]\s*\S+)"
 )
 _PREF_CUE_RE = re.compile(
     r"\b(?:remember|keep in mind|note that|don['’]t forget|prefer(?:s|red|ence|ences)?|"

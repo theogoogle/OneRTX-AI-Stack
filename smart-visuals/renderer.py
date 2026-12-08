@@ -14,7 +14,6 @@ import argparse
 import html as html_lib
 import http.client
 import json
-import math
 import re
 import textwrap
 from pathlib import Path
@@ -88,15 +87,8 @@ def _strip_json(raw: str) -> dict[str, Any]:
     return json.loads(text)
 
 
-def _normalize_model(model: str | None) -> str:
-    m = (model or "").strip().lower()
-    if m.startswith("local-"):
-        m = m[6:]
-    return "qwen4" if m in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") else "deep"
-
-
 def generate_spec_on_pro(topic_or_content: str, visual_type: str = "auto", language: str = "auto", model: str = "deep") -> dict[str, Any]:
-    synth_model = _normalize_model(model)
+    synth_model = (model or "").strip() or "deep"
     lang_note = (
         f"Write all labels and text in {language}."
         if language and language.lower() not in ("auto", "")
@@ -402,7 +394,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        synth_model = _normalize_model(args.model)
+        synth_model = (args.model or "").strip() or "deep"
         if args.spec_file:
             spec = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
         elif args.topic.strip():

@@ -1,0 +1,135 @@
+/* local patch: rich editorial images & seamless wallpaper fade */
+/* 1. Seamless #0d0d0d transition between the dark left sidebar and Chat Background Image */
+.dark #sidebar,
+.dark [id="sidebar"],
+.dark div:has(> #pinned-menu-items-list),
+.dark .border-gray-850\/30 {
+  border-inline-end-color: transparent !important;
+  border-right-color: transparent !important;
+}
+
+.dark [data-main-chat-pane]:has(div[style*="background-image"]),
+.dark div:has(> .relative > [data-main-chat-pane] div[style*="background-image"]),
+.dark div:has(> .relative > [data-main-chat-pane] div[style*="background-image"]) [data-panel-tab-bar] {
+  background-color: var(--color-gray-950, #0d0d0d) !important;
+  border-color: transparent !important;
+}
+
+/* Replace Open WebUI's flat 90% gray-900 (#171717) overlay with a smooth left->right #0d0d0d dissolve
+   so x=0 matches the #0d0d0d sidebar identically and the right-side dusk horizon shines clearly */
+.dark [data-main-chat-pane] div[style*="background-image"] + div {
+  background: linear-gradient(
+    90deg,
+    var(--color-gray-950, #0d0d0d) 0%,
+    var(--color-gray-950, #0d0d0d) 7%,
+    rgba(13, 13, 13, 0.90) 18%,
+    rgba(13, 13, 13, 0.56) 36%,
+    rgba(13, 13, 13, 0.26) 64%,
+    rgba(13, 13, 13, 0.12) 100%
+  ) !important;
+}
+
+.dark [data-main-chat-pane]:has(div[style*="background-image"]) div.bottom-0.bg-linear-to-t {
+  background: transparent !important;
+}
+
+/* 2. Editorial rounded cards & side-by-side 2-up/3-up gallery for inline Markdown news & web photos */
+div.relative.group:has(> button > img[data-cy="image"][src$="/favicon.png"]),
+p:has(> div:only-child > button > img[data-cy="image"][src$="/favicon.png"]),
+#response-content-container div.relative.group:has(> [data-cy="image-unavailable"]),
+.markdown-prose div.relative.group:has(> [data-cy="image-unavailable"]) {
+  display: none !important;
+}
+
+#response-content-container img:not([class*="favicon"]):not([class*="size-"]):not([width="16"]):not([width="32"]),
+.markdown-prose img:not([class*="favicon"]):not([class*="size-"]):not([width="16"]):not([width="32"]) {
+  display: block;
+  width: auto;
+  max-width: min(100%, 600px);
+  max-height: 280px;
+  object-fit: cover;
+  border-radius: 14px;
+  margin: 0.7rem 0 0.85rem 0;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+/* Multi-image paragraph (`![a](u1) ![b](u2)`): responsive side-by-side equal-height grid */
+#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]),
+.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)) !important;
+  gap: 12px !important;
+  align-items: stretch !important;
+  margin: 0.8rem 0 0.95rem 0 !important;
+}
+
+#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]) > div,
+.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) > div,
+#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]) > div > button,
+.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) > div > button {
+  width: 100% !important;
+  height: 100% !important;
+  display: block !important;
+}
+
+#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]) img[data-cy="image"],
+.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) img[data-cy="image"] {
+  width: 100% !important;
+  height: 215px !important;
+  max-height: 215px !important;
+  max-width: 100% !important;
+  object-fit: cover !important;
+  margin: 0 !important;
+}
+
+/* Consecutive single-image paragraphs (`![a](u1)\n\n![b](u2)` in existing chats): side-by-side on desktop */
+@media (min-width: 641px) {
+  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]),
+  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]),
+  .markdown-prose p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]),
+  .markdown-prose p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) {
+    display: inline-block !important;
+    width: calc(50% - 7px) !important;
+    vertical-align: top !important;
+    margin: 0.65rem 12px 0.85rem 0 !important;
+  }
+  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]),
+  .markdown-prose p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) {
+    margin-right: 0 !important;
+  }
+  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) > div,
+  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) > div,
+  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) > div > button,
+  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) > div > button {
+    width: 100% !important;
+    display: block !important;
+  }
+  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) img[data-cy="image"],
+  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) img[data-cy="image"],
+  .markdown-prose p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) img[data-cy="image"],
+  .markdown-prose p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) img[data-cy="image"] {
+    width: 100% !important;
+    height: 215px !important;
+    max-height: 215px !important;
+    max-width: 100% !important;
+    object-fit: cover !important;
+    margin: 0 !important;
+  }
+}
+
+#response-content-container img:not([class*="favicon"]):not([class*="size-"]):hover,
+.markdown-prose img:not([class*="favicon"]):not([class*="size-"]):hover {
+  transform: translateY(-1px) scale(1.006);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.36);
+}
+
+@media (max-width: 640px) {
+  #response-content-container img:not([class*="favicon"]):not([class*="size-"]),
+  .markdown-prose img:not([class*="favicon"]):not([class*="size-"]) {
+    width: 100%;
+    max-height: 220px;
+    border-radius: 12px;
+  }
+}

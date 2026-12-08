@@ -14,7 +14,6 @@ import json
 import re
 import sys
 import time
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -178,13 +177,6 @@ def _gather_sources(topic: str, queries: list[str]) -> list[dict[str, Any]]:
     return selected
 
 
-def _normalize_model(model: str | None) -> str:
-    m = (model or "").strip().lower()
-    if m.startswith("local-"):
-        m = m[6:]
-    return "qwen4" if m in ("qwen4", "qwen4-35b-a3b", "qwen4-35b-a3b@q4_k_xl") else "deep"
-
-
 def _synthesize_report(
     topic: str,
     language: str,
@@ -192,8 +184,7 @@ def _synthesize_report(
     sources: list[dict[str, Any]],
     model: str = "deep",
 ) -> str:
-    synth_model = _normalize_model(model)
-    label = "Qwen 4" if synth_model == "qwen4" else "Pro"
+    synth_model = (model or "").strip() or "deep"
     today = web_search.today_text()
     lang_rule = (
         f"Write the entire report in {language}."
@@ -248,7 +239,7 @@ def _synthesize_report(
     content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     content = re.sub(r"(?is)<think>.*?</think>", "", content).strip()
     if not content:
-        raise RuntimeError(f"{label} returned an empty deep research report.")
+        raise RuntimeError("Pro returned an empty deep research report.")
     return content
 
 
@@ -259,14 +250,13 @@ def run_research(
     export_pdf_flag: bool = True,
     model: str = "deep",
 ) -> dict[str, Any]:
-    synth_model = _normalize_model(model)
-    label = "Qwen 4" if synth_model == "qwen4" else "Pro"
+    synth_model = (model or "").strip() or "deep"
     t0 = time.time()
     _emit("🧭 Planning 4 complementary research angles…", done=False)
     queries = _plan_queries_cpu(topic)
     _emit(f"🔍 Searching {len(queries)} research queries via Tavily…", done=False)
     sources = _gather_sources(topic, queries)
-    _emit(f"🧠 Synthesizing cited report across {len(sources)} full sources on {label}…", done=False)
+    _emit(f"🧠 Synthesizing cited report across {len(sources)} full sources on Pro…", done=False)
     report = _synthesize_report(topic, language, queries, sources, model=synth_model)
 
     pdf_path = None

@@ -156,20 +156,6 @@ def _router_get_json(path: str, timeout: int = 5) -> dict[str, Any]:
         return json.loads(r.read().decode("utf-8"))
 
 
-def _router_post_json(path: str, payload: dict[str, Any], timeout: int = 420) -> dict[str, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    conn = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=timeout)
-    try:
-        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        raw = resp.read()
-        if resp.status >= 400:
-            raise RuntimeError(f"Router {path} HTTP {resp.status}: {raw.decode('utf-8', 'ignore')[:400]}")
-        return json.loads(raw.decode("utf-8"))
-    finally:
-        conn.close()
-
-
 def _router_post_sse_chat(
     payload: dict[str, Any],
     *,

@@ -20,13 +20,12 @@ import re
 import sqlite3
 import sys
 import time
-import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DB_PATH = HERE / "data" / "webui.db"
 EXPORT_DIR = HERE / "data" / "cache" / "files"
-ATTACH_SIMPLE_MODELS = ("auto", "deep", "qwen4", "think", "fast", "code")
+ATTACH_SIMPLE_MODELS = ("auto", "deep", "think", "fast", "code")
 
 TOOLS_CONFIG = [
     {
@@ -199,7 +198,6 @@ def _build_specs_and_valves(tool_id: str, tool_path: Path, valves_overrides: dic
     tools_obj = mod.Tools()
     has_user_valves = hasattr(tools_obj, "UserValves")
 
-    from open_webui.utils.plugin import get_function_module_from_cache  # noqa: F401
     from open_webui.utils.tools import convert_function_to_pydantic_model, convert_pydantic_model_to_openai_function_spec
 
     specs = []
@@ -214,6 +212,19 @@ def _build_specs_and_valves(tool_id: str, tool_path: Path, valves_overrides: dic
 
     valves_obj = tools_obj.Valves(**valves_overrides)
     return specs, valves_obj.model_dump(), has_user_valves
+
+
+def _merge_preserved_valves(valves_dict: dict, old_valves_raw, keys=None) -> dict:
+    try:
+        old_valves = json.loads(old_valves_raw) if old_valves_raw else {}
+    except Exception:
+        old_valves = {}
+    if isinstance(old_valves, dict):
+        target_keys = valves_dict.keys() if keys is None else keys
+        for k in target_keys:
+            if k in old_valves and old_valves[k] not in (None, ""):
+                valves_dict[k] = old_valves[k]
+    return valves_dict
 
 
 def _upsert_tool(con, owner_id: str, tool_cols: set, cfg: dict, now_ts: int) -> None:
@@ -238,63 +249,29 @@ def _upsert_tool(con, owner_id: str, tool_cols: set, cfg: dict, now_ts: int) -> 
         "has_user_valves": has_user_valves,
     }
 
+    specs_json = json.dumps(specs, ensure_ascii=False)
+    meta_json = json.dumps(meta, ensure_ascii=False)
     existing = con.execute("SELECT id, valves FROM tool WHERE id = ?", (tool_id,)).fetchone()
     if existing:
-        try:
-            old_valves = json.loads(existing[1]) if existing[1] else {}
-        except Exception:
-            old_valves = {}
-        if isinstance(old_valves, dict):
-            for k in cfg.get("preserve_valves", ()):
-                if k in old_valves and old_valves[k] not in (None, ""):
-                    valves_dict[k] = old_valves[k]
+        _merge_preserved_valves(valves_dict, existing[1], cfg.get("preserve_valves", ()))
+        valves_json = json.dumps(valves_dict, ensure_ascii=False)
+        active_sql = ", is_active = 1" if "is_active" in tool_cols else ""
         con.execute(
-            "UPDATE tool SET name = ?, content = ?, specs = ?, meta = ?, valves = ?, "
-            "updated_at = ?, is_active = 1 WHERE id = ?",
-            (
-                tool_name,
-                content,
-                json.dumps(specs, ensure_ascii=False),
-                json.dumps(meta, ensure_ascii=False),
-                json.dumps(valves_dict, ensure_ascii=False),
-                now_ts,
-                tool_id,
-            ),
+            f"UPDATE tool SET name = ?, content = ?, specs = ?, meta = ?, valves = ?, updated_at = ?{active_sql} WHERE id = ?",
+            (tool_name, content, specs_json, meta_json, valves_json, now_ts, tool_id),
         )
         action = "updated"
     else:
-        if "version_id" in tool_cols and "is_active" in tool_cols:
-            con.execute(
-                "INSERT INTO tool (id, user_id, name, content, specs, meta, valves, updated_at, created_at, version_id, is_active) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)",
-                (
-                    tool_id,
-                    owner_id,
-                    tool_name,
-                    content,
-                    json.dumps(specs, ensure_ascii=False),
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(valves_dict, ensure_ascii=False),
-                    now_ts,
-                    now_ts,
-                ),
-            )
-        else:
-            con.execute(
-                "INSERT INTO tool (id, user_id, name, content, specs, meta, valves, updated_at, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    tool_id,
-                    owner_id,
-                    tool_name,
-                    content,
-                    json.dumps(specs, ensure_ascii=False),
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(valves_dict, ensure_ascii=False),
-                    now_ts,
-                    now_ts,
-                ),
-            )
+        valves_json = json.dumps(valves_dict, ensure_ascii=False)
+        cols = ["id", "user_id", "name", "content", "specs", "meta", "valves", "updated_at", "created_at"]
+        vals = [tool_id, owner_id, tool_name, content, specs_json, meta_json, valves_json, now_ts, now_ts]
+        if "version_id" in tool_cols:
+            cols.append("version_id")
+            vals.append(None)
+        if "is_active" in tool_cols:
+            cols.append("is_active")
+            vals.append(1)
+        con.execute(f"INSERT INTO tool ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
         action = "inserted"
 
     # Privacy: keep all custom tools strictly Private (owner-only; never grant public '*' read access)
@@ -322,7 +299,9 @@ def _upsert_tool(con, owner_id: str, tool_cols: set, cfg: dict, now_ts: int) -> 
     print(f"Tool '{tool_id}' ({tool_name}) {action}: specs={spec_names}, newly_attached={attached or 'none'}")
 
 
-def _upsert_function(con, owner_id: str, fn_cols: set, cfg: dict, now_ts: int) -> None:
+def _upsert_function(
+    con, owner_id: str, fn_cols: set, cfg: dict, now_ts: int, preserve_valves: bool = True
+) -> None:
     fn_id = cfg["id"]
     fn_name = cfg["name"]
     fn_type = cfg["type"]
@@ -347,59 +326,27 @@ def _upsert_function(con, owner_id: str, fn_cols: set, cfg: dict, now_ts: int) -
         "description": cfg["fallback_desc"],
         "manifest": frontmatter,
     }
+    meta_json = json.dumps(meta, ensure_ascii=False)
     is_global = int(cfg.get("is_global", 1))
     existing = con.execute("SELECT id, valves FROM function WHERE id = ?", (fn_id,)).fetchone()
     if existing:
+        if preserve_valves:
+            _merge_preserved_valves(valves_dict, existing[1], cfg.get("preserve_valves"))
+        valves_json = json.dumps(valves_dict, ensure_ascii=False)
         con.execute(
             "UPDATE function SET name = ?, type = ?, content = ?, meta = ?, valves = ?, "
             "updated_at = ?, is_active = 1, is_global = ? WHERE id = ?",
-            (
-                fn_name,
-                fn_type,
-                content,
-                json.dumps(meta, ensure_ascii=False),
-                json.dumps(valves_dict, ensure_ascii=False),
-                now_ts,
-                is_global,
-                fn_id,
-            ),
+            (fn_name, fn_type, content, meta_json, valves_json, now_ts, is_global, fn_id),
         )
         action = "updated"
     else:
+        valves_json = json.dumps(valves_dict, ensure_ascii=False)
+        cols = ["id", "user_id", "name", "type", "content", "meta", "valves", "is_active", "is_global", "updated_at", "created_at"]
+        vals = [fn_id, owner_id, fn_name, fn_type, content, meta_json, valves_json, 1, is_global, now_ts, now_ts]
         if "version_id" in fn_cols:
-            con.execute(
-                "INSERT INTO function (id, user_id, name, type, content, meta, valves, is_active, is_global, updated_at, created_at, version_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL)",
-                (
-                    fn_id,
-                    owner_id,
-                    fn_name,
-                    fn_type,
-                    content,
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(valves_dict, ensure_ascii=False),
-                    is_global,
-                    now_ts,
-                    now_ts,
-                ),
-            )
-        else:
-            con.execute(
-                "INSERT INTO function (id, user_id, name, type, content, meta, valves, is_active, is_global, updated_at, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
-                (
-                    fn_id,
-                    owner_id,
-                    fn_name,
-                    fn_type,
-                    content,
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(valves_dict, ensure_ascii=False),
-                    is_global,
-                    now_ts,
-                    now_ts,
-                ),
-            )
+            cols.append("version_id")
+            vals.append(None)
+        con.execute(f"INSERT INTO function ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
         action = "inserted"
 
     print(f"Function '{fn_id}' ({fn_name}, type={fn_type}, global={is_global}) {action}")

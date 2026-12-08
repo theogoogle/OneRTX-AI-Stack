@@ -18,7 +18,6 @@ import locale
 import os
 import queue
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -26,19 +25,25 @@ import sys
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import local_guard  # noqa: E402  (refuses requests sent by web pages / DNS rebinding, security review 2026-11-08)
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import local_guard  # noqa: E402  (Host/Origin/Sec-Fetch-Site guard, ExclusiveServer, socket_disconnected)
+import page_text    # noqa: E402  (Playwright accessibility snapshot compression)
 
 HARNESS_DIR = Path.home() / "AI" / "northcua-harness"
 APP_CONFIG = HARNESS_DIR / "logs" / "my-config" / "app.example.yaml"
 MCP_HOST, MCP_PORT = "127.0.0.1", int(os.environ.get("NORTHCUA_MCP_PORT", "8933"))
+MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
 PLAYWRIGHT_HEADED_URL = "http://127.0.0.1:8931/mcp"
 PLAYWRIGHT_HEADLESS_URL = "http://127.0.0.1:8932/mcp"
 PLAYWRIGHT_BLOCK_TOOLS = {"browser_run_code_unsafe", "browser_file_upload", "browser_close"}
 SCREEN_MIN_MAX_TOKENS = 8192
+LOOP_CHECK_EVERY = 2000
+LLM_RETRY_WAIT_S = 0.5
 DEFAULT_MAX_STEPS = 15
 TIMEOUT_S = 360
 NO_WINDOW = 0x08000000
@@ -76,10 +81,8 @@ HEADED_HINT_RE = re.compile(
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 URL_RE = re.compile(r"https?://[^\s,)\"'>\]]+", re.I)
-DOMAIN_RE = re.compile(
-    r"\b((?:[a-z0-9-]+\.)+(?:com|co\.uk|org|org\.uk|gov\.uk|gov|net|io|ai|edu|ac\.uk|fr|de|eu)(?:/[^\s,)\"'>\]]*)?)\b",
-    re.I,
-)
+_TLDS = r"(?:com|co\.uk|org|org\.uk|gov\.uk|gov|net|io|ai|edu|ac\.uk|fr|de|eu)"
+DOMAIN_RE = re.compile(r"\b((?:[a-z0-9-]+\.)+" + _TLDS + r"(?:/[^\s,)\"'>\]]*)?)\b", re.I)
 
 KNOWN_SITES = (
     (re.compile(r"\bmet\s*office\b", re.I), "https://www.metoffice.gov.uk"),
@@ -93,7 +96,7 @@ KNOWN_SITES = (
     (re.compile(r"\byoutube\b", re.I), "https://www.youtube.com"),
     (re.compile(r"\bamazon\.co\.uk\b|\bamazon\s+uk\b", re.I), "https://www.amazon.co.uk"),
     (re.compile(r"\bamazon\.com\b|\bamazon\s+us\b", re.I), "https://www.amazon.com"),
-    (re.compile(r"\bamazon\b", re.I), "https://www.amazon.co.uk"),     # the user is in the UK
+    (re.compile(r"\bamazon\b", re.I), "https://www.amazon.co.uk"),     # UK default
 )
 
 # Phrases that explicitly ask the assistant to drive a browser or use NorthCUA even when another model is selected.
@@ -108,7 +111,7 @@ _REQ_PREFIX = (
 )
 _WEB_TARGET = (
     r"(?:https?://(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b)\S+"
-    r"|(?:[a-z0-9-]+\.)+(?:com|co\.uk|org|org\.uk|gov\.uk|gov|net|io|ai|edu|ac\.uk|fr|de|eu)\b)"
+    r"|(?:[a-z0-9-]+\.)+" + _TLDS + r"\b)"
 )
 # Well-known sites named without an address ("can you go to amazon and ...", 2026-11-08: answered "I can't browse"),
 # and "the X website" / "le site de X". Only used after a navigation verb at the start of a request (rule 4).
@@ -209,14 +212,14 @@ _FOLLOWUP_BROWSE_RE = re.compile(
     r"what\s+about\s+(?:on\s+|at\s+|in\s+|for\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
     r"tomorrow|tonight|this\s+weekend|next\s+week|january|february|march|april|may|june|july|august|september|october|november|december))\b|"
     r"\binstead\s*[.?!]*$|"
-    r"\bwhat\s+about\s+(?:on\s+|at\s+|in\s+|for\s+)?[A-Z][a-z]{2,}\b|"
+    r"\bwhat\s+about\s+(?:on\s+|at\s+|in\s+|for\s+)?(?-i:[A-Z][a-z]{2,})\b|"
     r"\b(ouvre|ouvrir|clique[rz]?|cherche[rz]?|recherche[rz]?|va\s+sur|allez\s+sur|retourne[rz]?\s+sur|"
     r"(?:maintenant|aussi|ensuite)\s+(?:v[ée]rifie|regarde|cherche|trouve|va|ouvre)|"
     r"v[ée]rifie[rz]?\s+(?:aussi|maintenant|sur|pour|les\s+horaires|la\s+m[ée]t[ée]o|les\s+[ée]v[ée]nements|demain|"
     r"lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)|"
     r"regarde[rz]?\s+(?:aussi|maintenant|sur|pour|demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche))\b|"
     r"\b(?:à\s+la\s+place|plut[ôo]t)\s*[.?!]*$|"
-    r"\bet\s+(?:pour|sur|[àa])\s+(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|demain|ce\s+week[- ]end|[A-ZÉÈÊ][a-zéèêàù]{2,})\b)",
+    r"\bet\s+(?:pour|sur|[àa])\s+(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|demain|ce\s+week[- ]end|(?-i:[A-ZÉÈÊ][a-zéèêàù]{2,}))\b)",
     re.I,
 )
 
@@ -247,44 +250,39 @@ def extract_start_url(query, url=""):
     return "https://duckduckgo.com"
 
 
+def _tool_names(body):
+    """Return raw tool names from OpenAI (`t['function']['name']`) or Anthropic (`t['name']`) tool specs."""
+    return [
+        ((t.get("function") or {}).get("name") or t.get("name") or "")
+        for t in ((body or {}).get("tools") or [])
+        if isinstance(t, dict)
+    ]
+
+
 def tool_short_names(body):
-    return {((t.get("function") or {}).get("name") or "").split("__")[-1]
-            for t in (body.get("tools") or []) if isinstance(t, dict)}
+    return {n.split("__")[-1] for n in _tool_names(body)}
 
 
 def has_only_harness_tools(body):
     """(is_harness_only, headed): True when the request includes NorthCUA Harness MCP tools (`northcua_browse*`)."""
-    names = tool_short_names(body)
-    harness = names & HARNESS_TOOLS
+    harness = tool_short_names(body) & HARNESS_TOOLS
     if not harness:
         return False, True
-    headed = "northcua_browse" in harness or "northcua_browse_headless" not in harness
-    return True, headed
+    return True, ("northcua_browse" in harness or "northcua_browse_headless" not in harness)
 
 
 def has_only_desktop_tools(body):
     """True when the request includes the Desktop Use MCP tool (`desktop_use` / `desktop_use_desktop_use` / `northcua_desktop`)."""
-    for t in (body.get("tools") or []):
-        if isinstance(t, dict):
-            n = ((t.get("function") or {}).get("name") or t.get("name") or "").lower()
-            if "desktop_use" in n or "northcua_desktop" in n:
-                return True
-    return False
+    return any("desktop_use" in n.lower() or "northcua_desktop" in n.lower() for n in _tool_names(body))
 
 
 def has_openwebui_playwright_tools(body):
     """(is_owui_pw, headed): True when Open WebUI's `Browser Use` (`browser_browser_*`) or
     `Browser Use (headless)` (`browser_headless_browser_*`) MCP tools are attached."""
-    names = [
-        ((t.get("function") or {}).get("name") or t.get("name") or "").lower()
-        for t in (body.get("tools") or [])
-        if isinstance(t, dict)
-    ]
-    has_headed = any(n.startswith("browser_browser_") for n in names)
-    has_headless = any(n.startswith("browser_headless_browser_") for n in names)
-    if not (has_headed or has_headless):
-        return False, False
-    return True, has_headed
+    low = [n.lower() for n in _tool_names(body)]
+    has_headed = any(n.startswith("browser_browser_") for n in low)
+    has_headless = any(n.startswith("browser_headless_browser_") for n in low)
+    return (True, has_headed) if (has_headed or has_headless) else (False, False)
 
 
 def _msg_text(msg):
@@ -386,12 +384,6 @@ def should_run_browser_loop(body, text, has_img=False):
     return "playwright", headed
 
 
-def should_run_harness(body, text, has_img=False):
-    """(run_now, headed): True when a `screen`-tier OpenAI request should execute a router-side browser loop."""
-    runner, headed = should_run_browser_loop(body, text, has_img)
-    return bool(runner), headed
-
-
 def build_query_from_messages(messages):
     """Combine the latest user request with brief earlier user questions (and last visited URL) if needed for context."""
     user_msgs = []
@@ -484,17 +476,7 @@ def _attach_kill_on_close_job(proc):
         return None
 
 
-def socket_disconnected(sock):
-    """True when the peer of a non-reading HTTP socket has closed or reset the connection."""
-    if sock is None:
-        return False
-    try:
-        r, _, _ = select.select([sock], [], [], 0)
-        if not r:
-            return False
-        return sock.recv(1, socket.MSG_PEEK) == b""
-    except OSError:
-        return True
+socket_disconnected = local_guard.socket_disconnected
 
 
 def _kill_process_tree(proc, job=None):
@@ -531,33 +513,67 @@ def _kill_process_tree(proc, job=None):
         pass
 
 
-def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_progress=None,
-                 should_stop=None, timeout_s=TIMEOUT_S):
-    """Run `northcua local web run` and return a result dict (`success`, `steps`, `answer`, `url`, `session_id`, `seconds`)."""
-    start_url = extract_start_url(query, url)
-    uv = _uv_exe()
-    cmd = [
-        uv, "run", "--no-sync", "northcua", "local", "web", "run",
-        "--app-config", str(APP_CONFIG),
-        "--url", start_url,
-        "--query", str(query),
-        "--max-steps", str(max_steps),
-        *(["--headed"] if headed else []),
-    ]
+def _result(success, status, answer, *, terminal_status=None, steps=0, t0=None, seconds=None, **extra):
+    """Build a uniform runner result dict for web, desktop, and Playwright loops."""
+    elapsed = round(time.time() - t0, 1) if (seconds is None and t0 is not None) else (seconds or 0.0)
+    out = {
+        "success": bool(success),
+        "status": status,
+        "terminal_status": status if terminal_status is None else terminal_status,
+        "steps": steps,
+        "answer": answer,
+        "seconds": elapsed,
+    }
+    if "trace_dir" in extra:
+        extra["trace_dir"] = str(extra["trace_dir"] or "")
+    out.update(extra)
+    return out
+
+
+def _harness_env():
     env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["OPENAI_API_KEY"] = "lm-studio"
-    env["NORTHCUA_MODEL"] = "local-screen"
+    env.update(
+        PYTHONUTF8="1",
+        PYTHONUNBUFFERED="1",
+        OPENAI_API_KEY="lm-studio",
+        NORTHCUA_MODEL="local-screen",
+    )
+    return env
 
-    if on_progress:
-        mode = "headed Chrome" if headed else "headless Chrome"
-        on_progress(f"🧭 **NorthCUA Harness** starting ({mode}, max {max_steps} steps) → `{start_url}`\n")
 
-    t0 = time.time()
-    session_id = None
-    trace_dir = None
-    in_thought = False
+def _resolve_trace_dir(trace_dir, session_id, glob_pattern, t0, required_file=None):
+    """Resolve the harness trace directory (falling back to the newest matching logs/<glob> dir since `t0`)."""
+    trace_path = (HARNESS_DIR / trace_dir) if trace_dir else (HARNESS_DIR / "logs" / session_id if session_id else None)
+    ready = bool(trace_path and ((trace_path / required_file).exists() if required_file else trace_path.exists()))
+    if not ready:
+        logs_dir = HARNESS_DIR / "logs"
+        cands = sorted(
+            (p for p in logs_dir.glob(glob_pattern) if p.stat().st_mtime >= t0 - 2),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        ) if logs_dir.exists() else []
+        if cands:
+            trace_path = cands[0]
+            session_id = session_id or trace_path.name
+    return trace_path, session_id
+
+
+def _run_harness_proc(
+    cmd,
+    env,
+    on_line,
+    *,
+    timeout_s,
+    should_stop=None,
+    stop_poll=None,
+    poll_s=0.25,
+    thread_name="northcua-stdout",
+    t0=None,
+):
+    """Run a NorthCUA CLI subprocess attached to a Kill-On-Close Job Object, streaming lines to `on_line`.
+    Returns `(raw_lines, timed_out, cancelled, extra_stopped)` after guaranteeing full process-tree cleanup.
+    """
+    t0 = time.time() if t0 is None else t0
     proc = subprocess.Popen(
         cmd,
         cwd=str(HARNESS_DIR),
@@ -571,7 +587,6 @@ def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_pro
         creationflags=NO_WINDOW,
     )
     job = _attach_kill_on_close_job(proc)
-
     line_q = queue.Queue()
 
     def _reader():
@@ -583,10 +598,9 @@ def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_pro
         finally:
             line_q.put(None)
 
-    threading.Thread(target=_reader, daemon=True, name="northcua-stdout").start()
+    threading.Thread(target=_reader, daemon=True, name=thread_name).start()
 
-    timed_out = False
-    cancelled = False
+    timed_out = cancelled = extra_stopped = False
     callback_error = None
     raw_lines = []
     try:
@@ -597,45 +611,22 @@ def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_pro
             if should_stop and should_stop():
                 cancelled = True
                 break
+            if stop_poll and stop_poll():
+                extra_stopped = True
+                break
             try:
-                raw_line = line_q.get(timeout=0.3)
+                raw_line = line_q.get(timeout=poll_s)
             except queue.Empty:
+                if stop_poll and stop_poll():
+                    extra_stopped = True
+                    break
                 if proc.poll() is not None and line_q.empty():
                     break
                 continue
             if raw_line is None:
                 break
             raw_lines.append(raw_line)
-            line = ANSI_RE.sub("", raw_line).strip().strip("│").strip()
-            if not line:
-                continue
-            m_sess = re.match(r"^Session:\s*(\S+)", line)
-            if m_sess:
-                session_id = m_sess.group(1).strip()
-                continue
-            m_trace = re.match(r"^Trace Directory:\s*(.+)$", line)
-            if m_trace:
-                trace_dir = m_trace.group(1).strip()
-                continue
-            m_step = re.match(r"^[›>]\s*Step\s+(\d+)", line)
-            if m_step:
-                in_thought = False
-                if on_progress:
-                    on_progress(f"\n**Step {m_step.group(1)}**\n")
-                continue
-            if line == "Thought:":
-                in_thought = True
-                continue
-            if line.startswith("Tool Summary:"):
-                in_thought = False
-                if on_progress:
-                    on_progress(f"🔧 `{line[len('Tool Summary:'):].strip()}`\n")
-                continue
-            if line.startswith(("Observation:", "Status:", "Terminal Status:", "Final Answer:", "Success:")):
-                in_thought = False
-                continue
-            if in_thought and on_progress and not line.startswith(("─", "═", "╭", "╰", "│")):
-                on_progress(line + "\n")
+            on_line(raw_line)
     except Exception as e:
         callback_error = e
     finally:
@@ -643,30 +634,73 @@ def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_pro
 
     if callback_error is not None:
         raise callback_error
+    return raw_lines, timed_out, cancelled, extra_stopped
 
-    elapsed = round(time.time() - t0, 1)
+
+def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_progress=None,
+                 should_stop=None, timeout_s=TIMEOUT_S):
+    """Run `northcua local web run` and return a result dict (`success`, `steps`, `answer`, `url`, `session_id`, `seconds`)."""
+    start_url = extract_start_url(query, url)
+    cmd = [
+        _uv_exe(), "run", "--no-sync", "northcua", "local", "web", "run",
+        "--app-config", str(APP_CONFIG),
+        "--url", start_url,
+        "--query", str(query),
+        "--max-steps", str(max_steps),
+        *(["--headed"] if headed else []),
+    ]
+    env = _harness_env()
+    if on_progress:
+        mode = "headed Chrome" if headed else "headless Chrome"
+        on_progress(f"🧭 **NorthCUA Harness** starting ({mode}, max {max_steps} steps) → `{start_url}`\n")
+
+    t0 = time.time()
+    state = {"session_id": None, "trace_dir": None, "in_thought": False}
+
+    def _on_line(raw_line):
+        line = ANSI_RE.sub("", raw_line).strip().strip("│").strip()
+        if not line:
+            return
+        m_sess = re.match(r"^Session:\s*(\S+)", line)
+        if m_sess:
+            state["session_id"] = m_sess.group(1).strip()
+            return
+        m_trace = re.match(r"^Trace Directory:\s*(.+)$", line)
+        if m_trace:
+            state["trace_dir"] = m_trace.group(1).strip()
+            return
+        m_step = re.match(r"^[›>]\s*Step\s+(\d+)", line)
+        if m_step:
+            state["in_thought"] = False
+            if on_progress:
+                on_progress(f"\n**Step {m_step.group(1)}**\n")
+            return
+        if line == "Thought:":
+            state["in_thought"] = True
+            return
+        if line.startswith("Tool Summary:"):
+            state["in_thought"] = False
+            if on_progress:
+                on_progress(f"🔧 `{line[len('Tool Summary:'):].strip()}`\n")
+            return
+        if line.startswith(("Observation:", "Status:", "Terminal Status:", "Final Answer:", "Success:")):
+            state["in_thought"] = False
+            return
+        if state["in_thought"] and on_progress and not line.startswith(("─", "═", "╭", "╰", "│")):
+            on_progress(line + "\n")
+
+    raw_lines, timed_out, cancelled, _ = _run_harness_proc(
+        cmd, env, _on_line,
+        timeout_s=timeout_s, should_stop=should_stop, poll_s=0.3, thread_name="northcua-stdout", t0=t0,
+    )
+    session_id, trace_dir = state["session_id"], state["trace_dir"]
+
     if cancelled:
-        return {
-            "success": False,
-            "status": "cancelled",
-            "terminal_status": "cancelled",
-            "steps": 0,
-            "answer": "NorthCUA Harness stopped (client disconnected).",
-            "url": start_url,
-            "session_id": session_id,
-            "trace_dir": str(trace_dir or ""),
-            "seconds": elapsed,
-        }
-    trace_path = (HARNESS_DIR / trace_dir) if trace_dir else (HARNESS_DIR / "logs" / session_id if session_id else None)
-    if not trace_path or not (trace_path / "result.json").exists():
-        web_dirs = sorted(
-            (p for p in (HARNESS_DIR / "logs").glob("web-*") if p.stat().st_mtime >= t0 - 2),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+        return _result(
+            False, "cancelled", "NorthCUA Harness stopped (client disconnected).",
+            t0=t0, url=start_url, session_id=session_id, trace_dir=trace_dir,
         )
-        if web_dirs:
-            trace_path = web_dirs[0]
-            session_id = session_id or trace_path.name
+    trace_path, session_id = _resolve_trace_dir(trace_dir, session_id, "web-*", t0, required_file="result.json")
     res_file = (trace_path / "result.json") if trace_path else None
 
     if not timed_out and res_file and res_file.exists():
@@ -676,43 +710,25 @@ def run_web_task(query, url="", max_steps=DEFAULT_MAX_STEPS, headed=True, on_pro
             answer = (res.get("final_answer") or "").strip()
             if not answer and steps_list:
                 answer = (steps_list[-1].get("assistant_text") or "").strip()
-            return {
-                "success": bool(res.get("success")),
-                "status": res.get("status", "unknown"),
-                "terminal_status": res.get("terminal_status", "unknown"),
-                "steps": len(steps_list),
-                "answer": answer or "NorthCUA finished without a final text answer.",
-                "url": start_url,
-                "session_id": session_id,
-                "trace_dir": str(trace_path),
-                "seconds": elapsed,
-            }
+            return _result(
+                res.get("success"), res.get("status", "unknown"),
+                answer or "NorthCUA finished without a final text answer.",
+                terminal_status=res.get("terminal_status", "unknown"),
+                steps=len(steps_list), t0=t0, url=start_url, session_id=session_id, trace_dir=trace_path,
+            )
         except Exception as e:
-            return {
-                "success": False,
-                "status": "failed",
-                "terminal_status": "read_error",
-                "steps": 0,
-                "answer": f"NorthCUA finished, but its result file could not be read: {e}",
-                "url": start_url,
-                "session_id": session_id,
-                "trace_dir": str(trace_path or ""),
-                "seconds": elapsed,
-            }
+            return _result(
+                False, "failed", f"NorthCUA finished, but its result file could not be read: {e}",
+                terminal_status="read_error", t0=t0, url=start_url, session_id=session_id, trace_dir=trace_path,
+            )
 
     tail = ANSI_RE.sub("", "".join(raw_lines[-20:])).strip()
     reason = f"timed out after {timeout_s} s" if timed_out else (tail[-400:] or "no result.json produced")
-    return {
-        "success": False,
-        "status": "failed",
-        "terminal_status": "timeout" if timed_out else "error",
-        "steps": 0,
-        "answer": f"NorthCUA Harness could not complete the task ({reason}).",
-        "url": start_url,
-        "session_id": session_id,
-        "trace_dir": str(trace_path or ""),
-        "seconds": elapsed,
-    }
+    return _result(
+        False, "failed", f"NorthCUA Harness could not complete the task ({reason}).",
+        terminal_status="timeout" if timed_out else "error",
+        t0=t0, url=start_url, session_id=session_id, trace_dir=trace_path,
+    )
 
 
 HUD_SCRIPT = Path(__file__).resolve().parent / "desktop_hud.py"
@@ -730,9 +746,12 @@ def _python_console_exe() -> str:
 def _extract_user_task_summary(query: str) -> str:
     """Extract the latest user request from a multi-turn query string for the permission popup & HUD."""
     q = str(query or "").strip()
-    marker = "Current request from the user:"
-    if marker in q:
-        q = q.split(marker, 1)[1].strip()
+    earlier_marker = "\n(Earlier context in this chat:"
+    if earlier_marker in q:
+        q = q.split(earlier_marker, 1)[0].strip()
+    legacy_marker = "Current request from the user:"
+    if legacy_marker in q:
+        q = q.split(legacy_marker, 1)[1].strip()
     return q or "Control the Windows desktop"
 
 
@@ -746,16 +765,10 @@ def run_desktop_task(
     show_hud=True,
 ):
     """Run `northcua local desktop run` on the Windows desktop with permission popup, active screen HUD, and F8/button stop."""
-    uv = _uv_exe()
     py_exe = _python_console_exe()
     task_summary = _extract_user_task_summary(query)
     t0 = time.time()
-
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["OPENAI_API_KEY"] = "lm-studio"
-    env["NORTHCUA_MODEL"] = "local-screen"
+    env = _harness_env()
 
     # 1. Permission popup on the interactive Windows desktop before touching mouse/keyboard
     if require_confirm and HUD_SCRIPT.exists():
@@ -763,13 +776,12 @@ def run_desktop_task(
             on_progress("⏳ **Waiting for your permission** on the desktop popup (click **Allow** or press **Enter** on your PC)...\n")
         confirm_proc = subprocess.Popen(
             [py_exe, "-I", str(HUD_SCRIPT), "--mode", "confirm", "--task", task_summary, "--timeout", "120"],
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
             env=env,
             creationflags=NO_WINDOW,
         )
+        confirm_job = _attach_kill_on_close_job(confirm_proc)
         confirm_cancelled = False
         try:
             while confirm_proc.poll() is None:
@@ -778,33 +790,14 @@ def run_desktop_task(
                     break
                 time.sleep(0.2)
         finally:
-            if confirm_proc.poll() is None:
-                _kill_process_tree(confirm_proc, None)
+            _kill_process_tree(confirm_proc, confirm_job)
 
         if confirm_cancelled:
-            return {
-                "success": False,
-                "status": "cancelled",
-                "terminal_status": "cancelled",
-                "steps": 0,
-                "answer": "Desktop Agent stopped (client disconnected).",
-                "session_id": None,
-                "trace_dir": "",
-                "seconds": round(time.time() - t0, 1),
-            }
+            return _result(False, "cancelled", "Desktop Agent stopped (client disconnected).", t0=t0, session_id=None, trace_dir="")
         if confirm_proc.returncode != 0:
             if on_progress:
                 on_progress("🚫 **Desktop control declined** on the PC permission popup.\n")
-            return {
-                "success": False,
-                "status": "declined",
-                "terminal_status": "declined",
-                "steps": 0,
-                "answer": "🚫 Desktop control was declined on the permission popup.",
-                "session_id": None,
-                "trace_dir": "",
-                "seconds": round(time.time() - t0, 1),
-            }
+            return _result(False, "declined", "🚫 Desktop control was declined on the permission popup.", t0=t0, session_id=None, trace_dir="")
         if on_progress:
             on_progress("✓ **Permission granted.** ")
 
@@ -822,25 +815,24 @@ def run_desktop_task(
         "'calc' opens Calculator, 'notepad' opens Notepad.]"
     )
     cmd = [
-        uv, "run", "--no-sync", "northcua", "local", "desktop", "run",
+        _uv_exe(), "run", "--no-sync", "northcua", "local", "desktop", "run",
         "--app-config", str(APP_CONFIG),
         "--query", desktop_query,
         "--max-steps", str(max_steps),
     ]
-
     if on_progress:
         on_progress(
             f"🖥️ **Desktop Agent (NorthCUA)** active (max {max_steps} steps — click **⏹ STOP** on the top bar or press **F8** anytime to stop)\n"
         )
 
     # 2. Launch the active screen border + top-center HUD with STOP (F8) button
-    hud_proc = None
+    hud_proc, hud_job = None, None
     if show_hud and HUD_SCRIPT.exists():
         try:
             hud_proc = subprocess.Popen(
                 [py_exe, "-I", str(HUD_SCRIPT), "--mode", "hud", "--task", task_summary],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
@@ -848,8 +840,9 @@ def run_desktop_task(
                 env=env,
                 creationflags=NO_WINDOW,
             )
+            hud_job = _attach_kill_on_close_job(hud_proc)
         except Exception:
-            hud_proc = None
+            hud_proc, hud_job = None, None
 
     def _hud_update(status_text: str) -> None:
         if hud_proc is None or hud_proc.poll() is not None or hud_proc.stdin is None:
@@ -861,183 +854,100 @@ def run_desktop_task(
             pass
 
     t0 = time.time()
-    session_id = None
-    trace_dir = None
-    section = None
-    current_step = 0
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(HARNESS_DIR),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=env,
-        creationflags=NO_WINDOW,
-    )
-    job = _attach_kill_on_close_job(proc)
+    state = {"session_id": None, "trace_dir": None, "section": None, "step": 0}
+    _sections = {
+        "Thought": "thought", "Thought:": "thought",
+        "Assistant": "assistant", "Assistant:": "assistant",
+        "Tools": "tools", "Tools:": "tools",
+        "Summary": "summary", "Run": "summary", "Warning": "summary",
+    }
 
-    line_q = queue.Queue()
+    def _enter_step(num):
+        state["section"] = None
+        state["step"] = int(num)
+        _hud_update(f"Step {state['step']}/{max_steps} — Inspecting screen & thinking...")
+        if on_progress:
+            on_progress(f"\n**Step {state['step']}**\n")
 
-    def _reader():
-        try:
-            for rline in proc.stdout:
-                line_q.put(rline)
-        except Exception:
-            pass
-        finally:
-            line_q.put(None)
+    def _on_line(raw_line):
+        clean_box = ANSI_RE.sub("", raw_line).strip()
+        m_step_box = re.match(r"^[┌╭]─\s*Step\s+(\d+)\b", clean_box)
+        if m_step_box:
+            return _enter_step(m_step_box.group(1))
+        if clean_box.startswith(("┌", "╭", "└", "╰", "─", "═")):
+            if "NorthCUA Summary" in clean_box:
+                state["section"] = "summary"
+            return
+        line = clean_box.strip("│").strip()
+        if not line:
+            return
+        m_sess = re.match(r"^Session:\s*(\S+)", line)
+        if m_sess:
+            state["session_id"] = m_sess.group(1).strip()
+            return
+        m_trace = re.match(r"^Trace Dir(?:ectory)?:\s*(.+)$", line)
+        if m_trace:
+            state["trace_dir"] = m_trace.group(1).strip()
+            return
+        m_step = re.match(r"^[›>]\s*Step\s+(\d+)", line)
+        if m_step:
+            return _enter_step(m_step.group(1))
+        if line in _sections:
+            state["section"] = _sections[line]
+            return
+        if state["section"] == "thought":
+            if line != "(none)" and on_progress:
+                on_progress(line + "\n")
+        elif state["section"] == "tools" and line.startswith("•"):
+            tool_desc = line.lstrip("•").strip()
+            _hud_update(f"Step {state['step'] or 1}/{max_steps} — 🔧 {tool_desc}")
+            if on_progress:
+                on_progress(f"🔧 `{tool_desc}`\n")
 
-    threading.Thread(target=_reader, daemon=True, name="northcua-desktop-stdout").start()
-
-    timed_out = False
-    cancelled = False
-    stopped_by_hud = False
-    callback_error = None
-    raw_lines = []
     try:
-        while True:
-            if time.time() - t0 >= timeout_s:
-                timed_out = True
-                break
-            if should_stop and should_stop():
-                cancelled = True
-                break
-            if hud_proc is not None and hud_proc.poll() == 42:
-                stopped_by_hud = True
-                break
-            try:
-                raw_line = line_q.get(timeout=0.25)
-            except queue.Empty:
-                if hud_proc is not None and hud_proc.poll() == 42:
-                    stopped_by_hud = True
-                    break
-                if proc.poll() is not None and line_q.empty():
-                    break
-                continue
-            if raw_line is None:
-                break
-            raw_lines.append(raw_line)
-            clean_box = ANSI_RE.sub("", raw_line).strip()
-            m_step_box = re.match(r"^[┌╭]─\s*Step\s+(\d+)\b", clean_box)
-            if m_step_box:
-                section = None
-                current_step = int(m_step_box.group(1))
-                _hud_update(f"Step {current_step}/{max_steps} — Inspecting screen & thinking...")
-                if on_progress:
-                    on_progress(f"\n**Step {current_step}**\n")
-                continue
-            if clean_box.startswith(("┌", "╭", "└", "╰", "─", "═")):
-                if "NorthCUA Summary" in clean_box:
-                    section = "summary"
-                continue
-            line = clean_box.strip("│").strip()
-            if not line:
-                continue
-            m_sess = re.match(r"^Session:\s*(\S+)", line)
-            if m_sess:
-                session_id = m_sess.group(1).strip()
-                continue
-            m_trace = re.match(r"^Trace Dir(?:ectory)?:\s*(.+)$", line)
-            if m_trace:
-                trace_dir = m_trace.group(1).strip()
-                continue
-            m_step = re.match(r"^[›>]\s*Step\s+(\d+)", line)
-            if m_step:
-                section = None
-                current_step = int(m_step.group(1))
-                _hud_update(f"Step {current_step}/{max_steps} — Inspecting screen & thinking...")
-                if on_progress:
-                    on_progress(f"\n**Step {current_step}**\n")
-                continue
-            if line in ("Thought", "Thought:"):
-                section = "thought"
-                continue
-            if line in ("Assistant", "Assistant:"):
-                section = "assistant"
-                continue
-            if line in ("Tools", "Tools:"):
-                section = "tools"
-                continue
-            if line in ("Summary", "Run", "Warning"):
-                section = "summary"
-                continue
-            if section == "thought":
-                if line != "(none)" and on_progress:
-                    on_progress(line + "\n")
-                continue
-            if section == "tools":
-                if line.startswith("•"):
-                    tool_desc = line.lstrip("•").strip()
-                    _hud_update(f"Step {current_step or 1}/{max_steps} — 🔧 {tool_desc}")
-                    if on_progress:
-                        on_progress(f"🔧 `{tool_desc}`\n")
-                continue
-    except Exception as e:
-        callback_error = e
+        raw_lines, timed_out, cancelled, stopped_by_hud = _run_harness_proc(
+            cmd, env, _on_line,
+            timeout_s=timeout_s,
+            should_stop=should_stop,
+            stop_poll=lambda: hud_proc is not None and hud_proc.poll() == 42,
+            poll_s=0.25,
+            thread_name="northcua-desktop-stdout",
+            t0=t0,
+        )
     finally:
-        _kill_process_tree(proc, job)
         if hud_proc is not None:
             try:
                 if hud_proc.stdin:
                     hud_proc.stdin.close()
             except Exception:
                 pass
-            if hud_proc.poll() is None:
-                _kill_process_tree(hud_proc, None)
+            _kill_process_tree(hud_proc, hud_job)
 
-    if callback_error is not None:
-        raise callback_error
-
-    elapsed = round(time.time() - t0, 1)
+    session_id, trace_dir, current_step = state["session_id"], state["trace_dir"], state["step"]
     if stopped_by_hud:
         if on_progress:
             on_progress("\n🛑 **Stopped by user from Desktop HUD (STOP button / F8).**\n")
-        return {
-            "success": False,
-            "status": "stopped_by_user",
-            "terminal_status": "stopped_by_user",
-            "steps": current_step,
-            "answer": "⏹ Desktop control was stopped from your screen (STOP button / F8).",
-            "session_id": session_id,
-            "trace_dir": str(trace_dir or ""),
-            "seconds": elapsed,
-        }
-    if cancelled:
-        return {
-            "success": False,
-            "status": "cancelled",
-            "terminal_status": "cancelled",
-            "steps": current_step,
-            "answer": "Desktop Agent stopped (client disconnected).",
-            "session_id": session_id,
-            "trace_dir": str(trace_dir or ""),
-            "seconds": elapsed,
-        }
-
-    trace_path = (HARNESS_DIR / trace_dir) if trace_dir else (HARNESS_DIR / "logs" / session_id if session_id else None)
-    if not trace_path or not trace_path.exists():
-        task_dirs = sorted(
-            (p for p in (HARNESS_DIR / "logs").glob("task-*") if p.stat().st_mtime >= t0 - 2),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+        return _result(
+            False, "stopped_by_user", "⏹ Desktop control was stopped from your screen (STOP button / F8).",
+            steps=current_step, t0=t0, session_id=session_id, trace_dir=trace_dir,
         )
-        if task_dirs:
-            trace_path = task_dirs[0]
-            session_id = session_id or trace_path.name
+    if cancelled:
+        return _result(
+            False, "cancelled", "Desktop Agent stopped (client disconnected).",
+            steps=current_step, t0=t0, session_id=session_id, trace_dir=trace_dir,
+        )
 
+    trace_path, session_id = _resolve_trace_dir(trace_dir, session_id, "task-*", t0)
     steps_file = (trace_path / "steps.jsonl") if trace_path else None
     eval_file = (trace_path / "evaluation.jsonl") if trace_path else None
 
     if not timed_out and trace_path and ((steps_file and steps_file.exists()) or (eval_file and eval_file.exists())):
         try:
-            steps_rows = []
-            if steps_file and steps_file.exists():
-                for sline in steps_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if sline.strip():
-                        steps_rows.append(json.loads(sline))
+            steps_rows = [
+                json.loads(sline)
+                for sline in (steps_file.read_text(encoding="utf-8", errors="replace").splitlines() if (steps_file and steps_file.exists()) else [])
+                if sline.strip()
+            ]
             eval_row = {}
             if eval_file and eval_file.exists():
                 for eline in eval_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1054,40 +964,26 @@ def run_desktop_task(
             ).strip()
             status = str(eval_row.get("status") or last_step.get("status") or td.get("action") or "completed")
             success = bool(td.get("success")) if "success" in td else (status == "finish" and bool(answer))
-            return {
-                "success": success,
-                "status": "completed" if success else status,
-                "terminal_status": str(td.get("reason") or status),
-                "steps": len(steps_rows) or int(eval_row.get("session_step") or 0),
-                "answer": answer or "Desktop Agent finished without a final text answer.",
-                "session_id": session_id,
-                "trace_dir": str(trace_path),
-                "seconds": elapsed,
-            }
+            return _result(
+                success, "completed" if success else status,
+                answer or "Desktop Agent finished without a final text answer.",
+                terminal_status=str(td.get("reason") or status),
+                steps=len(steps_rows) or int(eval_row.get("session_step") or 0),
+                t0=t0, session_id=session_id, trace_dir=trace_path,
+            )
         except Exception as e:
-            return {
-                "success": False,
-                "status": "failed",
-                "terminal_status": "read_error",
-                "steps": 0,
-                "answer": f"Desktop Agent finished, but its trace log could not be read: {e}",
-                "session_id": session_id,
-                "trace_dir": str(trace_path or ""),
-                "seconds": elapsed,
-            }
+            return _result(
+                False, "failed", f"Desktop Agent finished, but its trace log could not be read: {e}",
+                terminal_status="read_error", t0=t0, session_id=session_id, trace_dir=trace_path,
+            )
 
     tail = ANSI_RE.sub("", "".join(raw_lines[-25:])).strip()
     reason = f"timed out after {timeout_s} s" if timed_out else (tail[-400:] or "no desktop trace produced")
-    return {
-        "success": False,
-        "status": "failed",
-        "terminal_status": "timeout" if timed_out else "error",
-        "steps": 0,
-        "answer": f"Desktop Agent could not complete the task ({reason}).",
-        "session_id": session_id,
-        "trace_dir": str(trace_path or ""),
-        "seconds": elapsed,
-    }
+    return _result(
+        False, "failed", f"Desktop Agent could not complete the task ({reason}).",
+        terminal_status="timeout" if timed_out else "error",
+        t0=t0, session_id=session_id, trace_dir=trace_path,
+    )
 
 
 # ---------------------------------------------------------------- Playwright MCP loop (router built-in browser agent)
@@ -1185,22 +1081,18 @@ def _count_step_tokens(model, usage, step_msgs, thought, content, tool_calls, t0
         pass
 
 
-def _step_thought_loops(text):
-    """Detect degenerate consecutive repetition in the trailing reasoning window without aborting multi-pass checks."""
-    n = len(text)
-    if n >= 3000:
-        w = text[-250:]
-        if len(w.strip()) >= 80 and text[-3000:].count(w) >= 6:
-            return True
-    if n >= 6000:
-        w = text[-400:]
-        if len(w.strip()) >= 100 and text[-6000:].count(w) >= 5:
-            return True
-    if n >= 12000:
-        w = text[-600:]
-        if len(w.strip()) >= 120 and text[-12000:].count(w) >= 5:
-            return True
-    return False
+try:
+    import router_protocol  # noqa: E402
+    _step_thought_loops = router_protocol.thinking_loops
+except AttributeError:
+    def _step_thought_loops(text):
+        import router_protocol as _rp
+        return _rp.thinking_loops(text)
+
+
+def _is_transient_llm_error(err):
+    m = re.search(r"LM Studio HTTP (\d+)", str(err or ""))
+    return int(m.group(1)) in (408, 429, 500, 502, 503, 504) if m else True
 
 
 def run_playwright_task(
@@ -1224,6 +1116,17 @@ def run_playwright_task(
     in-flight LM Studio request within 0.25 s on client disconnect or timeout.
     """
     t0 = time.time()
+    pages_shrunk_bytes = 0
+    model_calls = 0
+    steps_done = 0
+    last_url = ""
+
+    def _pw_result(success, status, answer, *, terminal_status=None, **extra):
+        return _result(
+            success, status, answer, terminal_status=terminal_status, steps=steps_done, t0=t0,
+            model_calls=model_calls, url=last_url, pages_shrunk_kb=pages_shrunk_bytes // 1024, **extra,
+        )
+
     mcp_url = PLAYWRIGHT_HEADED_URL if headed else PLAYWRIGHT_HEADLESS_URL
     if on_progress:
         mode = "headed Chrome" if headed else "headless Chrome"
@@ -1233,17 +1136,10 @@ def run_playwright_task(
         mcp = _PlaywrightMCP(mcp_url)
         specs = [t for t in mcp.tools() if t.get("name") not in PLAYWRIGHT_BLOCK_TOOLS]
     except Exception as e:
-        return {
-            "success": False,
-            "status": "failed",
-            "terminal_status": "mcp_unreachable",
-            "steps": 0,
-            "model_calls": 0,
-            "answer": f"Playwright MCP server ({mcp_url}) could not be reached: {e}",
-            "url": "",
-            "pages_shrunk_kb": 0,
-            "seconds": round(time.time() - t0, 1),
-        }
+        return _pw_result(
+            False, "failed", f"Playwright MCP server ({mcp_url}) could not be reached: {e}",
+            terminal_status="mcp_unreachable",
+        )
 
     tools = [
         {
@@ -1268,29 +1164,19 @@ def run_playwright_task(
     if system_prompt:
         msgs = [{"role": "system", "content": system_prompt}] + msgs
 
-    pages_shrunk_bytes = 0
-    model_calls = 0
-    last_url = ""
     last_req_file = Path(__file__).with_name("last_request_screen.json")
-
-    def _shrink_in_place(step_msgs):
-        nonlocal pages_shrunk_bytes
-        if not page_shrink_fn:
-            return
-        tool_idx = [i for i, m in enumerate(step_msgs) if m.get("role") == "tool"]
-        for i in tool_idx:
-            limit = page_limit_last if i == tool_idx[-1] else page_limit_older
-            c = step_msgs[i].get("content")
-            if isinstance(c, str) and len(c) > limit // 2:
-                new = page_shrink_fn(c, limit)
-                if len(new) < len(c):
-                    pages_shrunk_bytes += len(c) - len(new)
-                    step_msgs[i]["content"] = new
 
     def _stream_llm_step(step_msgs, step_tools=None, reasoning_effort=None):
         """Stream one `/v1/chat/completions` turn from LM Studio, polling `should_stop` and `timeout_s` every 0.25 s."""
-        nonlocal model_calls
-        _shrink_in_place(step_msgs)
+        nonlocal model_calls, pages_shrunk_bytes
+        if page_shrink_fn:
+            pages_shrunk_bytes += page_text.shrink_messages(
+                step_msgs,
+                max_chars=page_limit_last,
+                keep_recent=1,
+                older_chars=page_limit_older,
+                shrink_fn=page_shrink_fn,
+            )
         req_body = {
             "model": model,
             "stream": True,
@@ -1349,15 +1235,13 @@ def run_playwright_task(
 
         threading.Thread(target=_worker, daemon=True, name="playwright-llm-step").start()
 
-        step_thought = ""
-        step_content = ""
+        thought_parts, thought_tail, thought_len, checked_at = [], "", 0, 0
+        content_parts = []
         step_usage = None
         step_t0 = time.time()
         tc_by_idx = {}
         finish_reason = None
-        looped = False
-        cancelled = False
-        timed_out = False
+        looped = cancelled = timed_out = False
         err_msg = None
 
         try:
@@ -1387,16 +1271,20 @@ def run_playwright_task(
                     finish_reason = choice["finish_reason"]
                 rc = delta.get("reasoning_content")
                 if rc:
-                    step_thought += rc
+                    thought_parts.append(rc)
+                    thought_len += len(rc)
+                    thought_tail = (thought_tail + rc)[-16000:]
                     if on_progress:
                         on_progress(rc)
-                    if _step_thought_loops(step_thought):
-                        looped = True
-                        _close_http_conn(conn_holder["conn"])
-                        break
+                    if thought_len - checked_at >= LOOP_CHECK_EVERY:
+                        checked_at = thought_len
+                        if _step_thought_loops(thought_tail):
+                            looped = True
+                            _close_http_conn(conn_holder["conn"])
+                            break
                 cc = delta.get("content")
                 if cc:
-                    step_content += cc
+                    content_parts.append(cc)
                 for tc in delta.get("tool_calls") or []:
                     idx = tc.get("index", 0)
                     cur = tc_by_idx.setdefault(
@@ -1414,6 +1302,8 @@ def run_playwright_task(
             _close_http_conn(conn_holder["conn"])
             raise
         finally:
+            step_thought = "".join(thought_parts)
+            step_content = "".join(content_parts)
             _count_step_tokens(model, step_usage, step_msgs, step_thought, step_content, tc_by_idx, step_t0)
 
         tool_calls = [tc_by_idx[k] for k in sorted(tc_by_idx)]
@@ -1431,62 +1321,47 @@ def run_playwright_task(
             "error": err_msg,
         }
 
-    steps_done = 0
+    def _run_step(step_msgs, step_tools=None, reasoning_effort=None):
+        sres = _stream_llm_step(step_msgs, step_tools=step_tools, reasoning_effort=reasoning_effort)
+        if sres.get("error") and not sres["cancelled"] and not sres["timed_out"] and _is_transient_llm_error(sres["error"]):
+            rem = timeout_s - (time.time() - t0)
+            if rem > 0 and not (should_stop and should_stop()):
+                if on_progress:
+                    on_progress(f"\n⚠️ *Transient model error ({sres['error'][:120]}); retrying once...*\n")
+                if LLM_RETRY_WAIT_S > 0:
+                    time.sleep(min(LLM_RETRY_WAIT_S, rem))
+                if should_stop and should_stop():
+                    sres["cancelled"] = True
+                elif time.time() - t0 >= timeout_s:
+                    sres["timed_out"] = True
+                else:
+                    sres = _stream_llm_step(step_msgs, step_tools=step_tools, reasoning_effort=reasoning_effort)
+        return sres
+
+    def _abort_if_terminal(sres):
+        if sres["cancelled"]:
+            return _pw_result(False, "cancelled", "Browser agent stopped (client disconnected).")
+        if sres["timed_out"]:
+            return _pw_result(False, "failed", f"Browser agent timed out after {timeout_s} s.", terminal_status="timeout")
+        if sres.get("error"):
+            err = sres["error"]
+            return _pw_result(False, "failed", f"Browser agent model error: {err}", terminal_status="llm_error", error=err)
+        return None
+
     for step in range(1, max_steps + 1):
         if time.time() - t0 >= timeout_s:
-            return {
-                "success": False,
-                "status": "failed",
-                "terminal_status": "timeout",
-                "steps": steps_done,
-                "model_calls": model_calls,
-                "answer": f"Browser agent timed out after {timeout_s} s.",
-                "url": last_url,
-                "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                "seconds": round(time.time() - t0, 1),
-            }
+            return _pw_result(False, "failed", f"Browser agent timed out after {timeout_s} s.", terminal_status="timeout")
         if should_stop and should_stop():
-            return {
-                "success": False,
-                "status": "cancelled",
-                "terminal_status": "cancelled",
-                "steps": steps_done,
-                "model_calls": model_calls,
-                "answer": "Browser agent stopped (client disconnected).",
-                "url": last_url,
-                "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                "seconds": round(time.time() - t0, 1),
-            }
+            return _pw_result(False, "cancelled", "Browser agent stopped (client disconnected).")
 
         steps_done = step
         if on_progress:
             on_progress(f"\n**Step {step}**\n")
 
-        sres = _stream_llm_step(msgs, step_tools=tools)
-        if sres["cancelled"]:
-            return {
-                "success": False,
-                "status": "cancelled",
-                "terminal_status": "cancelled",
-                "steps": steps_done,
-                "model_calls": model_calls,
-                "answer": "Browser agent stopped (client disconnected).",
-                "url": last_url,
-                "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                "seconds": round(time.time() - t0, 1),
-            }
-        if sres["timed_out"]:
-            return {
-                "success": False,
-                "status": "failed",
-                "terminal_status": "timeout",
-                "steps": steps_done,
-                "model_calls": model_calls,
-                "answer": f"Browser agent timed out after {timeout_s} s.",
-                "url": last_url,
-                "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                "seconds": round(time.time() - t0, 1),
-            }
+        sres = _run_step(msgs, step_tools=tools)
+        abort = _abort_if_terminal(sres)
+        if abort is not None:
+            return abort
 
         calls = sres["tool_calls"]
         content = (sres["content"] or "").strip()
@@ -1505,46 +1380,19 @@ def run_playwright_task(
                     ),
                 }
             ]
-            sres = _stream_llm_step(recovery_msgs, step_tools=tools, reasoning_effort="none")
-            if sres["cancelled"]:
-                return {
-                    "success": False,
-                    "status": "cancelled",
-                    "terminal_status": "cancelled",
-                    "steps": steps_done,
-                    "model_calls": model_calls,
-                    "answer": "Browser agent stopped (client disconnected).",
-                    "url": last_url,
-                    "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                    "seconds": round(time.time() - t0, 1),
-                }
-            if sres["timed_out"]:
-                return {
-                    "success": False,
-                    "status": "failed",
-                    "terminal_status": "timeout",
-                    "steps": steps_done,
-                    "model_calls": model_calls,
-                    "answer": f"Browser agent timed out after {timeout_s} s.",
-                    "url": last_url,
-                    "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                    "seconds": round(time.time() - t0, 1),
-                }
+            sres = _run_step(recovery_msgs, step_tools=tools, reasoning_effort="none")
+            abort = _abort_if_terminal(sres)
+            if abort is not None:
+                return abort
             calls = sres["tool_calls"]
             content = (sres["content"] or "").strip()
 
         if not calls:
-            return {
-                "success": bool(content),
-                "status": "completed" if content else "incomplete",
-                "terminal_status": "completed" if content else "empty_answer",
-                "steps": steps_done,
-                "model_calls": model_calls,
-                "answer": content or "Browser agent finished without a text answer.",
-                "url": last_url,
-                "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                "seconds": round(time.time() - t0, 1),
-            }
+            return _pw_result(
+                bool(content), "completed" if content else "incomplete",
+                content or "Browser agent finished without a text answer.",
+                terminal_status="completed" if content else "empty_answer",
+            )
 
         if content and on_progress:
             on_progress(f"\n{content}\n")
@@ -1553,17 +1401,7 @@ def run_playwright_task(
         images = []
         for c in calls:
             if should_stop and should_stop():
-                return {
-                    "success": False,
-                    "status": "cancelled",
-                    "terminal_status": "cancelled",
-                    "steps": steps_done,
-                    "model_calls": model_calls,
-                    "answer": "Browser agent stopped (client disconnected).",
-                    "url": last_url,
-                    "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-                    "seconds": round(time.time() - t0, 1),
-                }
+                return _pw_result(False, "cancelled", "Browser agent stopped (client disconnected).")
             raw_name = (c.get("function") or {}).get("name") or ""
             name = raw_name.removeprefix("playwright_")
             raw_args = (c.get("function") or {}).get("arguments") or "{}"
@@ -1607,22 +1445,28 @@ def run_playwright_task(
             ),
         }
     ]
-    sres = _stream_llm_step(final_msgs, step_tools=None, reasoning_effort="none")
+    sres = _run_step(final_msgs, step_tools=None, reasoning_effort="none")
+    abort = _abort_if_terminal(sres)
+    if abort is not None:
+        return abort
     content = (sres["content"] or "").strip()
-    return {
-        "success": bool(content),
-        "status": "max_steps_reached" if content else "incomplete",
-        "terminal_status": "max_steps_reached",
-        "steps": steps_done,
-        "model_calls": model_calls,
-        "answer": content or f"Browser agent reached {max_steps} steps without finishing.",
-        "url": last_url,
-        "pages_shrunk_kb": pages_shrunk_bytes // 1024,
-        "seconds": round(time.time() - t0, 1),
-    }
+    return _pw_result(
+        bool(content), "max_steps_reached" if content else "incomplete",
+        content or f"Browser agent reached {max_steps} steps without finishing.",
+        terminal_status="max_steps_reached",
+    )
 
 
 # ---------------------------------------------------------------- MCP server (127.0.0.1:8933/mcp)
+_WEB_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "task": {"type": "string", "description": "Full instructions for what to find or do on the web."},
+        "url": {"type": "string", "description": "Optional starting URL (e.g. https://www.metoffice.gov.uk). Leave empty to auto-select."},
+    },
+    "required": ["task"],
+}
+
 MCP_TOOLS = [
     {
         "name": "desktop_use",
@@ -1633,10 +1477,7 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "Full instructions for what to do or check on the Windows desktop.",
-                },
+                "task": {"type": "string", "description": "Full instructions for what to do or check on the Windows desktop."},
             },
             "required": ["task"],
         },
@@ -1647,20 +1488,7 @@ MCP_TOOLS = [
             "Run the official NorthCUA web agent harness in a visible Chrome browser window to complete a "
             "multi-step browsing task (navigating, typing, clicking, reading pages) and return the final answer."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "Full instructions for what to find or do on the web.",
-                },
-                "url": {
-                    "type": "string",
-                    "description": "Optional starting URL (e.g. https://www.metoffice.gov.uk). Leave empty to auto-select.",
-                },
-            },
-            "required": ["task"],
-        },
+        "inputSchema": _WEB_TOOL_SCHEMA,
     },
     {
         "name": "northcua_browse_headless",
@@ -1668,20 +1496,7 @@ MCP_TOOLS = [
             "Run the official NorthCUA web agent harness in a headless Chrome browser (no visible window) "
             "to complete a multi-step browsing task and return the final answer."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "Full instructions for what to find or do on the web.",
-                },
-                "url": {
-                    "type": "string",
-                    "description": "Optional starting URL (e.g. https://en.wikipedia.org). Leave empty to auto-select.",
-                },
-            },
-            "required": ["task"],
-        },
+        "inputSchema": _WEB_TOOL_SCHEMA,
     },
 ]
 
@@ -1730,13 +1545,23 @@ class _MCPHandler(BaseHTTPRequestHandler):
             return self._send_json(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "invalid Content-Length"}})
+        if length < 0 or length > MAX_MCP_BODY_BYTES:
+            self.close_connection = True
+            code = 413 if length > MAX_MCP_BODY_BYTES else 400
+            return self._send_json(code, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"invalid Content-Length: {length}"}})
+        try:
             msg = json.loads(self.rfile.read(length) or b"{}")
         except Exception as e:
             return self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
+        if not isinstance(msg, dict):
+            return self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "JSON-RPC payload must be an object"}})
 
-        method = msg.get("method", "")
+        method = str(msg.get("method") or "")
         req_id = msg.get("id")
-        params = msg.get("params") or {}
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         if method.startswith("notifications/") or req_id is None:
             self.send_response(202)
@@ -1763,58 +1588,36 @@ class _MCPHandler(BaseHTTPRequestHandler):
             return self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
 
         if method == "tools/call":
+            def _tool_reply(text, is_error=False):
+                return self._send_json(200, {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": text}], "isError": is_error},
+                })
+
             name = (params.get("name") or "").split("__")[-1]
             args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                return _tool_reply("Parameter 'arguments' must be an object.", is_error=True)
             if name not in (HARNESS_TOOLS | DESKTOP_TOOLS):
-                return self._send_json(200, {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True},
-                })
+                return _tool_reply(f"Unknown tool: {name}", is_error=True)
             task = str(args.get("task") or args.get("query") or "").strip()
             if not task:
-                return self._send_json(200, {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": "Parameter 'task' is required."}], "isError": True},
-                })
+                return _tool_reply("Parameter 'task' is required.", is_error=True)
+
+            stop_fn = lambda: socket_disconnected(self.connection)
             if name in DESKTOP_TOOLS:
-                res = run_desktop_task(
+                res = run_desktop_task(task, should_stop=stop_fn)
+                footer = f"[NorthCUA Desktop: {res['status']} in {res['steps']} steps, {res['seconds']}s]"
+            else:
+                res = run_web_task(
                     task,
-                    should_stop=lambda: socket_disconnected(self.connection),
+                    url=str(args.get("url") or "").strip(),
+                    headed=(name != "northcua_browse_headless"),
+                    should_stop=stop_fn,
                 )
-                summary = (
-                    f"{res['answer']}\n\n"
-                    f"[NorthCUA Desktop: {res['status']} in {res['steps']} steps, {res['seconds']}s]"
-                )
-                return self._send_json(200, {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": summary}],
-                        "isError": not res["success"],
-                    },
-                })
-            url = str(args.get("url") or "").strip()
-            headed = name != "northcua_browse_headless"
-            res = run_web_task(
-                task,
-                url=url,
-                headed=headed,
-                should_stop=lambda: socket_disconnected(self.connection),
-            )
-            summary = (
-                f"{res['answer']}\n\n"
-                f"[NorthCUA Harness: {res['status']} in {res['steps']} steps, {res['seconds']}s, start URL: {res['url']}]"
-            )
-            return self._send_json(200, {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": summary}],
-                    "isError": not res["success"],
-                },
-            })
+                footer = f"[NorthCUA Harness: {res['status']} in {res['steps']} steps, {res['seconds']}s, start URL: {res['url']}]"
+            return _tool_reply(f"{res['answer']}\n\n{footer}", is_error=not res["success"])
 
         return self._send_json(200, {
             "jsonrpc": "2.0",
@@ -1824,12 +1627,11 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
 
 def start_server():
-    srv = ThreadingHTTPServer((MCP_HOST, MCP_PORT), _MCPHandler)
-    srv.daemon_threads = True
+    srv = local_guard.ExclusiveServer((MCP_HOST, MCP_PORT), _MCPHandler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="northcua-mcp").start()
     return srv
 
 
 if __name__ == "__main__":
     print(f"NorthCUA MCP server listening on http://{MCP_HOST}:{MCP_PORT}/mcp")
-    ThreadingHTTPServer((MCP_HOST, MCP_PORT), _MCPHandler).serve_forever()
+    local_guard.ExclusiveServer((MCP_HOST, MCP_PORT), _MCPHandler).serve_forever()

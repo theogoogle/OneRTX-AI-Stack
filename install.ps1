@@ -206,7 +206,7 @@ Write-Host "`n[2/5] Deploying files into $InstallDir..." -ForegroundColor Green
 Copy-DirContents 'router' $targetLmsScripts
 Copy-DirContents 'lmstudio-model-configs' $targetLmsCfg
 
-foreach ($f in @('run.ps1', 'patch_agent_names.py', 'setup_backup.py', 'setup-snapshot.json')) {
+foreach ($f in @('run.ps1', 'patch_agent_names.py', 'custom.css', 'setup_backup.py', 'setup-snapshot.json')) {
     Copy-FileIfExists "open-webui\$f" (Join-Path $targetOwui $f)
 }
 New-SecretFileIfMissing (Join-Path $targetOwui '.webui_secret_key') 32

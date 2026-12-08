@@ -1,4 +1,4 @@
-"""Friendly names, 1-click dropdown visibility, and native Auto -> Open Code dispatch in Open WebUI.
+"""Friendly names, 1-click dropdown visibility, native Auto -> Open Code dispatch, and UI polish in Open WebUI.
 
 Patches (idempotent; re-applied on every Open WebUI start by AI\\open-webui\\run.ps1):
 1. open_webui/utils/agents/discovery.py:
@@ -7,29 +7,68 @@ Patches (idempotent; re-applied on every Open WebUI start by AI\\open-webui\\run
    - Sorts coding agents right below '💻 Coding / Planning' ('think') in /api/models.
    - Auto-resolves the user's default terminal connection in /api/models and /api/chat/completions when terminal_id is
      omitted, so agents are always 1-click selectable without ticking '🛠️ Coding Agents' first.
-   - When '💡 Smart' ('auto') is selected in a saved chat, checks parent agent session state or asks the local router
-     (POST http://127.0.0.1:4000/route-check) and transparently dispatches multi-file / CLI / test-verified builds to
-     '🧑‍💻 Open Code (Agent)' with native tool cards, bash approvals, and relabeled message headers.
+   - When '💡 Smart' ('auto') is selected in a saved chat, checks 3-hop parent agent session state or asks the local
+     router (POST http://127.0.0.1:4000/route-check) and transparently dispatches multi-file / CLI / test-verified
+     builds to '🧑‍💻 Open Code (Agent)' with native tool cards, bash approvals, and relabeled message headers.
 3. open_webui/utils/tools.py, open_webui/utils/middleware.py & open_webui/tools/builtin.py:
-   - Exposes built-in `generate_image` (and `edit_image` when enabled) to native function-calling models whenever
-     `image_generation.enable` is on, even when the user did not manually toggle `+` -> `Image` in the composer.
-   - Adds a system hint when `+` -> `Image` IS toggled on in native FC mode so bare visual noun phrases still call
-     `generate_image`.
-   - Merges server-side `model.info.meta.toolIds` into `tool_ids` inside `process_chat_payload` so stale browser tabs
-     never drop newly attached default model tools.
-   - Coerces stringified `image_urls` arguments (e.g. JSON-encoded list strings from llama.cpp/Gemma) in `edit_image`
-     into a flat `list[str]` before resolving URLs/files.
-4. open_webui/frontend/_app/immutable/chunks (ResponseMessage toolbar):
-   - Renders `response_token/s` and `generation_time_s` (or token count fallback) as an always-visible inline badge
-     next to the `ⓘ` Info icon below every assistant message (desktop & mobile), and enables click/tap opening of the
-     full token-usage popup on touch devices.
+   - Always exposes built-in `generate_image` / `edit_image` in native FC mode when enabled, adds a system hint when
+     `+` -> `Image` is toggled on, merges server-side `model.info.meta.toolIds`, and coerces stringified `image_urls`.
+4. open_webui/frontend/_app/immutable/chunks & frontend/index.html & static/custom.css:
+   - Inline `tok/s · dur` badge + touch-friendly usage popup, `💡 Smart (<Model>)` badge + non-arena guard,
+     sibling `custom.css` deployment, and batched `index.html` importmap + stylesheet cache-busting.
 """
+import hashlib
 import importlib.util
 import inspect
+import json
+import re
 import sys
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+CUSTOM_CSS_FILE = HERE / "custom.css"
+
+
+def _patch_file(path: Path, fn, label: str) -> bool:
+    """Read UTF-8 file preserving CRLF/LF, run `fn(src) -> (new_src, status)`, write only on change."""
+    if not path.is_file():
+        print(f"{label}: not found, patch skipped")
+        return False
+    raw = path.read_text(encoding="utf-8")
+    nl = "\r\n" if "\r\n" in raw else "\n"
+    src = raw.replace("\r\n", "\n")
+    new_src, status = fn(src)
+    if new_src != src:
+        path.write_text(new_src.replace("\n", nl), encoding="utf-8")
+        print(f"{label}: {status}")
+        return True
+    print(f"{label}: {status}")
+    return False
+
+
+def _upsert_anchored_block(src: str, marker: str, anchor: str, block: str) -> tuple[str, str | None]:
+    """Insert `block` before unique `anchor`, or replace existing `marker..anchor` block in place."""
+    if marker not in src:
+        if src.count(anchor) != 1:
+            return src, None
+        return src.replace(anchor, block + anchor, 1), "inserted"
+    start = src.find("\n" + marker)
+    if start == -1:
+        start = src.find(marker)
+    end = src.find(anchor, start) if start != -1 else -1
+    if start == -1 or end == -1:
+        return src, "ok"
+    want = block if src[start] == "\n" else block.lstrip("\n")
+    if src[start:end] != want:
+        return src[:start] + want + src[end:], "updated"
+    return src, "ok"
+
+
+# ---------------------------------------------------------------------------
+# 1. open_webui/utils/agents/discovery.py
+# ---------------------------------------------------------------------------
 MARKER = "# local patch: friendly agent names"
+DISCOVERY_ANCHOR = "\nasync def get_models("
 TARGET = "            'name': f'{agent[\"id\"]}/{model[\"id\"]}',\n"
 REPLACEMENT = "            'name': _display_name(agent, model),\n"
 META_TARGET = "                'meta': {\n                    'capabilities': {\n"
@@ -60,6 +99,30 @@ def _display_name(agent, model):
 
 '''
 
+
+def patch_discovery(pkg: Path) -> None:
+    def _apply(src: str) -> tuple[str, str]:
+        if MARKER not in src:
+            if TARGET not in src or src.count(DISCOVERY_ANCHOR) != 1:
+                return src, "Open WebUI code changed, patch skipped"
+            src = src.replace(TARGET, REPLACEMENT, 1)
+            src, _ = _upsert_anchored_block(src, MARKER, DISCOVERY_ANCHOR, HELPER)
+            if META_TARGET in src:
+                src = src.replace(META_TARGET, META_REPLACEMENT, 1)
+            return src, "patched"
+        src, st = _upsert_anchored_block(src, MARKER, DISCOVERY_ANCHOR, HELPER)
+        updated = st == "updated"
+        if META_TARGET in src and "'description': AGENT_DESCRIPTIONS" not in src:
+            src = src.replace(META_TARGET, META_REPLACEMENT, 1)
+            updated = True
+        return src, "updated helper" if updated else "already patched"
+
+    _patch_file(pkg / "utils" / "agents" / "discovery.py", _apply, "discovery.py")
+
+
+# ---------------------------------------------------------------------------
+# 2. open_webui/main.py
+# ---------------------------------------------------------------------------
 ORDER_MARKER = "# local patch: agent models after Plan"
 ORDER_TARGET = (
     "            log.debug('Agent discovery unavailable: %s', type(exc).__name__)\n"
@@ -83,9 +146,7 @@ ORDER_REPLACEMENT = (
 
 AUTO_HELPER_MARKER = "# local patch: smart auto -> opencode + 1-click agents"
 AUTO_HELPER_ANCHOR = "\n@app.get('/api/models')\n"
-AUTO_HELPER_BLOCK = f'''
-{AUTO_HELPER_MARKER} (AI\\open-webui\\patch_agent_names.py)
-async def _default_terminal_id_for_user(user):
+AUTO_HELPER_BLOCK = f"\n{AUTO_HELPER_MARKER} (AI\\open-webui\\patch_agent_names.py)\n" + '''async def _default_terminal_id_for_user(user):
     try:
         from open_webui.models.users import UserModel
         from open_webui.utils.tether import get_terminal_connections
@@ -101,22 +162,22 @@ def _router_route_check_sync(messages, tool_ids=None, features=None):
     import json as _json
     conn = http.client.HTTPConnection('127.0.0.1', 4000, timeout=35)
     try:
-        payload = {{
+        payload = {
             'messages': messages or [],
             'tool_ids': list(tool_ids or []),
-            'features': features if isinstance(features, dict) else {{}},
-        }}
+            'features': features if isinstance(features, dict) else {},
+        }
         conn.request(
             'POST',
             '/route-check',
             _json.dumps(payload).encode('utf-8'),
-            {{'Content-Type': 'application/json'}},
+            {'Content-Type': 'application/json'},
         )
         resp = conn.getresponse()
         raw = resp.read()
-        return _json.loads(raw) if resp.status == 200 else {{}}
+        return _json.loads(raw) if resp.status == 200 else {}
     except Exception:
-        return {{}}
+        return {}
     finally:
         conn.close()
 
@@ -149,14 +210,14 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
     try:
         from open_webui.utils.agents.discovery import get_models as get_agent_models
         from open_webui.utils.auth import decode_token as _decode_token
-        _features = form_data.get('features') if isinstance(form_data.get('features'), dict) else {{}}
+        _features = form_data.get('features') if isinstance(form_data.get('features'), dict) else {}
         _raw_tids = form_data.get('tool_ids')
         _req_tids = [str(t) for t in _raw_tids if t] if isinstance(_raw_tids, (list, tuple, set)) else []
         _app_state = getattr(getattr(request, 'app', None), 'state', None)
         _models_map = getattr(_app_state, 'MODELS', None) if _app_state is not None else None
         _mobj = _models_map.get(model_id) if hasattr(_models_map, 'get') else None
         _minfo = _mobj.get('info') if isinstance(_mobj, dict) else getattr(_mobj, 'info', None)
-        _mmeta = (_minfo.get('meta') if isinstance(_minfo, dict) else getattr(_minfo, 'meta', None)) or {{}}
+        _mmeta = (_minfo.get('meta') if isinstance(_minfo, dict) else getattr(_minfo, 'meta', None)) or {}
         _raw_mtids = _mmeta.get('toolIds') if isinstance(_mmeta, dict) else getattr(_mmeta, 'toolIds', None)
         _model_tids = [str(t) for t in _raw_mtids if t] if isinstance(_raw_mtids, (list, tuple, set)) else []
         _merged_tids = list(dict.fromkeys([*_req_tids, *_model_tids]))
@@ -169,7 +230,7 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
         want_opencode = False
         resume_model = None
         if not is_new and cid:
-            umsg = form_data.get('user_message') or form_data.get('parent_message') or {{}}
+            umsg = form_data.get('user_message') or form_data.get('parent_message') or {}
             pid = umsg.get('parentId') or form_data.get('parent_id')
             for _ in range(3):
                 if not pid:
@@ -177,7 +238,7 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
                 prev_msg = await Chats.get_message_by_id_and_message_id(cid, pid)
                 if not prev_msg:
                     break
-                tok = ((prev_msg or {{}}).get('meta') or {{}}).get('agent')
+                tok = ((prev_msg or {}).get('meta') or {}).get('agent')
                 dec = _decode_token(tok) if isinstance(tok, str) else None
                 if dec and (dec.get('typ') == 'agent_session' or dec.get('purpose') == 'terminal-agent'):
                     if dec.get('provider') == 'opencode':
@@ -202,14 +263,14 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
             tid = await _default_terminal_id_for_user(user)
         if not tid:
             return model_id
-        probe = {{**form_data, 'terminal_id': tid}}
+        probe = {**form_data, 'terminal_id': tid}
         cands = await get_agent_models(request, user, probe, provider='opencode', cwd=requested_directory)
         chosen = (
-            next((c for c in cands if (c.get('agent') or {{}}).get('model') == resume_model), None)
+            next((c for c in cands if (c.get('agent') or {}).get('model') == resume_model), None)
             if resume_model
             else None
         ) or next(
-            (c for c in cands if 'local-think' in str((c.get('agent') or {{}}).get('model') or '')),
+            (c for c in cands if 'local-think' in str((c.get('agent') or {}).get('model') or '')),
             None,
         ) or (cands[0] if cands else None)
         if not chosen:
@@ -222,7 +283,7 @@ async def _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, re
             mids[0]['model_id'] = new_id
         elif isinstance(mids, dict) and len(mids) == 1:
             only_val = next(iter(mids.values()))
-            form_data['message_ids'] = [{{'model_id': new_id, 'message_id': only_val}}]
+            form_data['message_ids'] = [{'model_id': new_id, 'message_id': only_val}]
         return new_id
     except Exception as exc:
         log.debug('Smart auto -> opencode dispatch skipped: %s', exc)
@@ -238,8 +299,7 @@ MODELS_TID_REPLACEMENT = (
     f"    {MODELS_TID_MARKER}\n"
     "    if not terminal_id:\n"
     "        terminal_id = await _default_terminal_id_for_user(user)\n"
-    "    if terminal_id:\n"
-    "        from open_webui.utils.agents.discovery import get_models as get_agent_models\n"
+    + MODELS_TID_TARGET
 )
 
 CHAT_DISPATCH_MARKER = "# local patch: auto -> opencode dispatch & 1-click agent terminal_id"
@@ -250,8 +310,7 @@ CHAT_DISPATCH_TARGET = (
 CHAT_DISPATCH_REPLACEMENT = (
     f"    {CHAT_DISPATCH_MARKER}\n"
     "    model_id = await _prepare_agent_or_auto_dispatch(request, user, form_data, model_id, requested_directory)\n"
-    "    agent_model = None\n"
-    "    if isinstance(model_id, str) and model_id.startswith('agent:'):\n"
+    + CHAT_DISPATCH_TARGET
 )
 
 UPSERT_MODEL_TARGET = "                        **({'modelName': agent_model['name']} if agent_model else {}),\n"
@@ -261,108 +320,46 @@ UPSERT_MODEL_REPLACEMENT = (
 
 
 def patch_main(pkg: Path) -> None:
-    path = pkg / "main.py"
-    raw = path.read_text(encoding="utf-8")
-    nl = "\r\n" if "\r\n" in raw else "\n"
-    src = raw.replace("\r\n", "\n")
-    changed = []
+    def _apply(src: str) -> tuple[str, str]:
+        changed = []
+        if ORDER_MARKER not in src:
+            if src.count(ORDER_TARGET) == 1 and "model_order_list = await Config.get('ui.model_order_list')" in src:
+                src = src.replace(ORDER_TARGET, ORDER_REPLACEMENT, 1)
+                changed.append("order")
+            else:
+                print("agent order: Open WebUI code changed, patch skipped")
 
-    if ORDER_MARKER not in src:
-        if src.count(ORDER_TARGET) == 1 and "model_order_list = await Config.get('ui.model_order_list')" in src:
-            src = src.replace(ORDER_TARGET, ORDER_REPLACEMENT, 1)
-            changed.append("order")
-        else:
-            print("agent order: Open WebUI code changed, patch skipped")
-    else:
-        old_line = "        _after = _order.get('deep', len(_order))\n"
-        new_line = "        _after = _order.get('think', _order.get('deep', len(_order)))\n"
-        if old_line in src:
-            src = src.replace(old_line, new_line, 1)
-            changed.append("order-rank")
-
-    if AUTO_HELPER_MARKER not in src:
-        if src.count(AUTO_HELPER_ANCHOR) == 1:
-            src = src.replace(AUTO_HELPER_ANCHOR, AUTO_HELPER_BLOCK + AUTO_HELPER_ANCHOR, 1)
+        src, st = _upsert_anchored_block(src, AUTO_HELPER_MARKER, AUTO_HELPER_ANCHOR, AUTO_HELPER_BLOCK)
+        if st == "inserted":
             changed.append("auto-helper")
-        else:
+        elif st == "updated":
+            changed.append("auto-helper-updated")
+        elif st is None:
             print("auto helper: anchor not found, patch skipped")
-    else:
-        _ah_start = src.find("\n" + AUTO_HELPER_MARKER)
-        if _ah_start == -1:
-            _ah_start = src.find(AUTO_HELPER_MARKER)
-        _ah_end = src.find(AUTO_HELPER_ANCHOR, _ah_start) if _ah_start != -1 else -1
-        if _ah_start != -1 and _ah_end != -1:
-            _cur_block = src[_ah_start:_ah_end]
-            _new_block = AUTO_HELPER_BLOCK if src[_ah_start] == "\n" else AUTO_HELPER_BLOCK.lstrip("\n")
-            if _cur_block != _new_block:
-                src = src[:_ah_start] + _new_block + src[_ah_end:]
-                changed.append("auto-helper-updated")
 
-    if MODELS_TID_MARKER not in src and AUTO_HELPER_MARKER in src:
-        if src.count(MODELS_TID_TARGET) == 1:
-            src = src.replace(MODELS_TID_TARGET, MODELS_TID_REPLACEMENT, 1)
-            changed.append("1-click-models")
-        else:
-            print("1-click models: target not found, patch skipped")
+        for marker, target, rep, name in (
+            (MODELS_TID_MARKER, MODELS_TID_TARGET, MODELS_TID_REPLACEMENT, "1-click-models"),
+            (CHAT_DISPATCH_MARKER, CHAT_DISPATCH_TARGET, CHAT_DISPATCH_REPLACEMENT, "auto-dispatch"),
+        ):
+            if marker not in src and AUTO_HELPER_MARKER in src:
+                if src.count(target) == 1:
+                    src = src.replace(target, rep, 1)
+                    changed.append(name)
+                else:
+                    print(f"{name}: target not found, patch skipped")
 
-    if CHAT_DISPATCH_MARKER not in src and AUTO_HELPER_MARKER in src:
-        if src.count(CHAT_DISPATCH_TARGET) == 1:
-            src = src.replace(CHAT_DISPATCH_TARGET, CHAT_DISPATCH_REPLACEMENT, 1)
-            changed.append("auto-dispatch")
-        else:
-            print("auto dispatch: target not found, patch skipped")
+        if UPSERT_MODEL_REPLACEMENT not in src and src.count(UPSERT_MODEL_TARGET) == 1:
+            src = src.replace(UPSERT_MODEL_TARGET, UPSERT_MODEL_REPLACEMENT, 1)
+            changed.append("message-model-sync")
 
-    if UPSERT_MODEL_REPLACEMENT not in src and src.count(UPSERT_MODEL_TARGET) == 1:
-        src = src.replace(UPSERT_MODEL_TARGET, UPSERT_MODEL_REPLACEMENT, 1)
-        changed.append("message-model-sync")
+        return src, f"patched ({', '.join(changed)})" if changed else "already patched"
 
-    if changed:
-        path.write_text(src.replace("\n", nl), encoding="utf-8")
-        print(f"main.py: patched ({', '.join(changed)})")
-    else:
-        print("main.py: already patched")
+    _patch_file(pkg / "main.py", _apply, "main.py")
 
 
-def patch_discovery(pkg: Path) -> None:
-    path = pkg / "utils" / "agents" / "discovery.py"
-    raw = path.read_text(encoding="utf-8")
-    nl = "\r\n" if "\r\n" in raw else "\n"
-    src = raw.replace("\r\n", "\n")
-
-    anchor = "\nasync def get_models("
-    if MARKER in src:
-        updated = False
-        _start = src.find("\n" + MARKER)
-        if _start == -1:
-            _start = src.find(MARKER)
-        _end = src.find(anchor, _start) if _start != -1 else -1
-        if _start != -1 and _end != -1:
-            _cur_helper = src[_start:_end]
-            _new_helper = HELPER if src[_start] == "\n" else HELPER.lstrip("\n")
-            if _cur_helper != _new_helper:
-                src = src[:_start] + _new_helper + src[_end:]
-                updated = True
-        if META_TARGET in src and "'description': AGENT_DESCRIPTIONS" not in src:
-            src = src.replace(META_TARGET, META_REPLACEMENT, 1)
-            updated = True
-        if updated:
-            path.write_text(src.replace("\n", nl), encoding="utf-8")
-            print("discovery.py: updated helper")
-        else:
-            print("discovery.py: already patched")
-        return
-
-    if TARGET not in src or anchor not in src:
-        print("discovery.py: Open WebUI code changed, patch skipped")
-        return
-
-    src = src.replace(TARGET, REPLACEMENT, 1).replace(anchor, HELPER + anchor, 1)
-    if META_TARGET in src:
-        src = src.replace(META_TARGET, META_REPLACEMENT, 1)
-    path.write_text(src.replace("\n", nl), encoding="utf-8")
-    print("discovery.py: patched")
-
-
+# ---------------------------------------------------------------------------
+# 3. open_webui/utils/tools.py, utils/middleware.py, tools/builtin.py
+# ---------------------------------------------------------------------------
 IMG_TOOLS_MARKER = "# local patch: expose generate_image without clicking + -> Image"
 IMG_TOOLS_TARGET = (
     "    if (\n"
@@ -384,20 +381,7 @@ IMG_TOOLS_TARGET = (
 )
 IMG_TOOLS_REPLACEMENT = (
     f"    {IMG_TOOLS_MARKER} (AI\\\\open-webui\\\\patch_agent_names.py)\n"
-    "    if (\n"
-    "        is_builtin_tool_enabled('image_generation')\n"
-    "        and config.get('image_generation.enable')\n"
-    "        and get_model_capability('image_generation')\n"
-    "        and await has_user_permission('image_generation')\n"
-    "    ):\n"
-    "        builtin_functions.append(generate_image)\n"
-    "    if (\n"
-    "        is_builtin_tool_enabled('image_generation')\n"
-    "        and config.get('images.edit.enable')\n"
-    "        and get_model_capability('image_generation')\n"
-    "        and await has_user_permission('image_generation')\n"
-    "    ):\n"
-    "        builtin_functions.append(edit_image)\n"
+    + IMG_TOOLS_TARGET.replace("        and features.get('image_generation')\n", "")
 )
 
 IMG_MW_MARKER = "# local patch: hint native FC model when + -> Image switch is on"
@@ -406,10 +390,7 @@ IMG_MW_TARGET = (
     "                if metadata.get('params', {}).get('function_calling') == 'legacy':\n"
     "                    form_data = await chat_image_generation_handler(request, form_data, extra_params, user)\n"
 )
-IMG_MW_REPLACEMENT = (
-    "                # Skip forced image generation when native FC is enabled - model can use generate_image tool\n"
-    "                if metadata.get('params', {}).get('function_calling') == 'legacy':\n"
-    "                    form_data = await chat_image_generation_handler(request, form_data, extra_params, user)\n"
+IMG_MW_REPLACEMENT = IMG_MW_TARGET + (
     "                else:\n"
     f"                    {IMG_MW_MARKER} (AI\\\\open-webui\\\\patch_agent_names.py)\n"
     "                    form_data['messages'] = add_or_update_system_message(\n"
@@ -424,9 +405,7 @@ MODEL_TIDS_MW_TARGET = (
     "    form_data['messages'] = set_tool_approval_prompt(form_data['messages'])\n"
     "    tool_ids = form_data.pop('tool_ids', None)\n"
 )
-MODEL_TIDS_MW_REPLACEMENT = (
-    "    form_data['messages'] = set_tool_approval_prompt(form_data['messages'])\n"
-    "    tool_ids = form_data.pop('tool_ids', None)\n"
+MODEL_TIDS_MW_REPLACEMENT = MODEL_TIDS_MW_TARGET + (
     f"    {MODEL_TIDS_MW_MARKER} (AI\\\\open-webui\\\\patch_agent_names.py)\n"
     "    if payload_tools is None:\n"
     "        _model_tids = ((model.get('info') or {}).get('meta') or {}).get('toolIds') or []\n"
@@ -434,15 +413,13 @@ MODEL_TIDS_MW_REPLACEMENT = (
     "            tool_ids = list(dict.fromkeys([*(tool_ids or []), *_model_tids]))\n"
 )
 
-
 EDIT_IMG_URLS_MARKER = "# local patch: coerce stringified image_urls in edit_image"
 EDIT_IMG_URLS_ANCHOR = "\nasync def edit_image(\n"
 EDIT_IMG_URLS_TARGET = "        resolved_images = []\n        for url in image_urls:\n"
 EDIT_IMG_URLS_REPLACEMENT = (
     f"        {EDIT_IMG_URLS_MARKER} (AI/open-webui/patch_agent_names.py)\n"
     "        image_urls = _coerce_edit_image_urls(image_urls)\n"
-    "        resolved_images = []\n"
-    "        for url in image_urls:\n"
+    + EDIT_IMG_URLS_TARGET
 )
 
 
@@ -485,61 +462,53 @@ def _coerce_edit_image_urls(image_urls):
 
 
 def patch_image_tools(pkg: Path) -> None:
-    tpath = pkg / "utils" / "tools.py"
-    traw = tpath.read_text(encoding="utf-8")
-    tnl = "\r\n" if "\r\n" in traw else "\n"
-    tsrc = traw.replace("\r\n", "\n")
-    if IMG_TOOLS_MARKER in tsrc:
-        print("tools.py: already patched")
-    elif tsrc.count(IMG_TOOLS_TARGET) == 1:
-        tsrc = tsrc.replace(IMG_TOOLS_TARGET, IMG_TOOLS_REPLACEMENT, 1)
-        tpath.write_text(tsrc.replace("\n", tnl), encoding="utf-8")
-        print("tools.py: patched (always expose generate_image/edit_image)")
-    else:
-        print("tools.py: target not found, patch skipped")
+    def _apply_tools(src: str) -> tuple[str, str]:
+        if IMG_TOOLS_MARKER in src:
+            return src, "already patched"
+        if src.count(IMG_TOOLS_TARGET) == 1:
+            return src.replace(IMG_TOOLS_TARGET, IMG_TOOLS_REPLACEMENT, 1), "patched (always expose generate_image/edit_image)"
+        return src, "target not found, patch skipped"
 
-    mpath = pkg / "utils" / "middleware.py"
-    mraw = mpath.read_text(encoding="utf-8")
-    mnl = "\r\n" if "\r\n" in mraw else "\n"
-    msrc = mraw.replace("\r\n", "\n")
-    mchanged = []
-    if IMG_MW_MARKER not in msrc:
-        if msrc.count(IMG_MW_TARGET) == 1:
-            msrc = msrc.replace(IMG_MW_TARGET, IMG_MW_REPLACEMENT, 1)
-            mchanged.append("Image switch hint for native FC")
-        else:
-            print("middleware.py: Image switch target not found, patch skipped")
-    if MODEL_TIDS_MW_MARKER not in msrc:
-        if msrc.count(MODEL_TIDS_MW_TARGET) == 1:
-            msrc = msrc.replace(MODEL_TIDS_MW_TARGET, MODEL_TIDS_MW_REPLACEMENT, 1)
-            mchanged.append("merge server-side model toolIds")
-        else:
-            print("middleware.py: model toolIds target not found, patch skipped")
-    if mchanged:
-        mpath.write_text(msrc.replace("\n", mnl), encoding="utf-8")
-        print(f"middleware.py: patched ({', '.join(mchanged)})")
-    else:
-        print("middleware.py: already patched")
+    def _apply_middleware(src: str) -> tuple[str, str]:
+        changed = []
+        for marker, target, rep, desc in (
+            (IMG_MW_MARKER, IMG_MW_TARGET, IMG_MW_REPLACEMENT, "Image switch hint for native FC"),
+            (MODEL_TIDS_MW_MARKER, MODEL_TIDS_MW_TARGET, MODEL_TIDS_MW_REPLACEMENT, "merge server-side model toolIds"),
+        ):
+            if marker not in src:
+                if src.count(target) == 1:
+                    src = src.replace(target, rep, 1)
+                    changed.append(desc)
+                else:
+                    print(f"middleware.py: {desc} target not found, patch skipped")
+        return src, f"patched ({', '.join(changed)})" if changed else "already patched"
 
-    bpath = pkg / "tools" / "builtin.py"
-    braw = bpath.read_text(encoding="utf-8")
-    bnl = "\r\n" if "\r\n" in braw else "\n"
-    bsrc = braw.replace("\r\n", "\n")
-    if EDIT_IMG_URLS_MARKER in bsrc:
-        print("builtin.py: already patched")
-    elif bsrc.count(EDIT_IMG_URLS_ANCHOR) == 1 and bsrc.count(EDIT_IMG_URLS_TARGET) == 1:
-        helper_src = inspect.getsource(_coerce_edit_image_urls).rstrip() + "\n\n\n"
-        bsrc = bsrc.replace(EDIT_IMG_URLS_ANCHOR, "\n" + helper_src + "async def edit_image(\n", 1)
-        bsrc = bsrc.replace(EDIT_IMG_URLS_TARGET, EDIT_IMG_URLS_REPLACEMENT, 1)
-        bpath.write_text(bsrc.replace("\n", bnl), encoding="utf-8")
-        print("builtin.py: patched (coerce stringified image_urls in edit_image)")
-    else:
-        print("builtin.py: target not found, patch skipped")
+    def _apply_builtin(src: str) -> tuple[str, str]:
+        if EDIT_IMG_URLS_MARKER in src:
+            return src, "already patched"
+        if src.count(EDIT_IMG_URLS_ANCHOR) == 1 and src.count(EDIT_IMG_URLS_TARGET) == 1:
+            helper_src = inspect.getsource(_coerce_edit_image_urls).rstrip() + "\n\n\n"
+            src = src.replace(EDIT_IMG_URLS_ANCHOR, "\n" + helper_src + "async def edit_image(\n", 1)
+            src = src.replace(EDIT_IMG_URLS_TARGET, EDIT_IMG_URLS_REPLACEMENT, 1)
+            return src, "patched (coerce stringified image_urls in edit_image)"
+        return src, "target not found, patch skipped"
+
+    _patch_file(pkg / "utils" / "tools.py", _apply_tools, "tools.py")
+    _patch_file(pkg / "utils" / "middleware.py", _apply_middleware, "middleware.py")
+    _patch_file(pkg / "tools" / "builtin.py", _apply_builtin, "builtin.py")
 
 
-USAGE_BADGE_MARKER = "/* local patch: inline tok/s badge */"
+# ---------------------------------------------------------------------------
+# 4. Frontend chunks, custom.css & single-pass batched index.html update
+# ---------------------------------------------------------------------------
 _ID = r"[A-Za-z_$][\w$]*"
-USAGE_BADGE_RE_PATTERN = (
+IMPORTMAP_MARKER = "<!-- local patch: inline tok/s badge importmap -->"
+USAGE_BADGE_MARKER = "/* local patch: inline tok/s badge */"
+SMART_LABEL_MARKER = "/* local patch: smart model badge v2 */"
+SMART_LABEL_END = "/* end smart model badge */"
+SMART_ARENA_MARKER = "/* local patch: smart selected_model_id */"
+
+USAGE_BADGE_RE = re.compile(
     rf'allowHTML:!0,placement:"bottom",children:\((?P<p1>{_ID}),(?P<p2>{_ID})\)=>{{var (?P<el>{_ID})=(?P<clone>{_ID})\(\);'
     rf'(?P<eff>{_ID})\((?P<arg>{_ID})=>{{(?P<attr>{_ID})\((?P=el),"aria-label",(?P=arg)\),'
     rf'(?P=attr)\((?P=el),"aria-describedby",`usage-\${{(?P<get>{_ID})\((?P<msg>{_ID})\),(?P<thunk>{_ID})\(\(\)=>(?P=get)\((?P=msg)\)\.id\)\?\?""}}`\),'
@@ -548,6 +517,29 @@ USAGE_BADGE_RE_PATTERN = (
     rf'rounded-lg dark:hover:text-gray-400 hover:text-gray-600 transition whitespace-pre-wrap`\),'
     rf'(?P=attr)\((?P=el),"id",`info-\${{(?P=get)\((?P=msg)\),(?P=thunk)\(\(\)=>(?P=get)\((?P=msg)\)\.id\)\?\?""}}`\)}},\[(?P<arr>\(\)=>\((?P<i18n>{_ID})\(\),(?P=thunk)\()'
 )
+DERIVED_RE = re.compile(rf"let {_ID}=({_ID})\(\(\)=>\(")
+SMART_LABEL_RE = re.compile(
+    rf'(?P<eff>{_ID})\(\(\)=>\((?P<models>{_ID})\(\),(?P<get>{_ID})\((?P<msg>{_ID})\)\),'
+    rf'\(\)=>{{(?P<set>{_ID})\((?P<mvar>{_ID}),(?P=models)\(\)\.find\((?P<it>{_ID})=>(?P=it)\.id===(?P=get)\((?P=msg)\)\.model\)\)}}\),'
+    rf'(?P=eff)\(\(\)=>\((?P=get)\((?P=mvar)\),(?P<i18n>{_ID})\(\),(?P=get)\((?P=msg)\)\),'
+    rf'\(\)=>{{(?P=set)\((?P<nvar>{_ID}),(?P=get)\((?P=mvar)\)\?(?P<loc>{_ID})\((?P=get)\((?P=mvar)\),(?P=i18n)\(\)\.language\):'
+    rf'(?P=get)\((?P=msg)\)\.modelName\|\|(?P=get)\((?P=msg)\)\.model\)}}\)'
+)
+SMART_LABEL_V2_RE = re.compile(
+    re.escape(SMART_LABEL_MARKER)
+    + rf'(?P<eff>{_ID})\(\(\)=>\((?P<models>{_ID})\(\),(?P<get>{_ID})\((?P<msg>{_ID})\)\),'
+    + rf'\(\)=>{{const _m=(?P=get)\((?P=msg)\),_auto=_m\.model==="auto"\|\|_m\.model==="local-auto",'
+    + rf'_tid=_auto&&_m\.selectedModelId\?_m\.selectedModelId:_m\.model;'
+    + rf'(?P<set>{_ID})\((?P<mvar>{_ID}),(?P=models)\(\)\.find\((?P<it>{_ID})=>(?P=it)\.id===_tid\)\|\|'
+    + rf'(?P=models)\(\)\.find\((?P=it)=>(?P=it)\.id===_m\.model\)\)}}\),'
+    + rf'(?P=eff)\(\(\)=>\((?P=get)\((?P=mvar)\),(?P<i18n>{_ID})\(\),(?P=get)\((?P=msg)\)\),'
+    + rf'\(\)=>{{.*?'
+    + rf'(?P=set)\((?P<nvar>{_ID}),(?P=get)\((?P=mvar)\)\?(?P<loc>{_ID})\((?P=get)\((?P=mvar)\),(?P=i18n)\(\)\.language\):_m\.modelName\|\|_m\.model\)}}\)'
+    + re.escape(SMART_LABEL_END),
+    re.S,
+)
+SMART_ARENA_RE = re.compile(rf'(?P<sel>{_ID})&&\((?P<msg>{_ID})\.selectedModelId=(?P=sel),(?P=msg)\.arena=!0\)')
+IMPORTMAP_BLOCK_RE = re.compile(re.escape(IMPORTMAP_MARKER) + r'\n\s*<script type="importmap">(.*?)</script>', re.S)
 
 
 def _render_usage_badge_replacement(m, derived_fn: str) -> str:
@@ -586,160 +578,6 @@ def _render_usage_badge_replacement(m, derived_fn: str) -> str:
     )
 
 
-IMPORTMAP_MARKER = "<!-- local patch: inline tok/s badge importmap -->"
-SMART_LABEL_V1_MARKER = "/* local patch: smart model badge */"
-SMART_LABEL_MARKER = "/* local patch: smart model badge v2 */"
-SMART_LABEL_END = "/* end smart model badge */"
-SMART_ARENA_MARKER = "/* local patch: smart selected_model_id */"
-CUSTOM_CSS_MARKER = "/* local patch: rich editorial images & seamless wallpaper fade */"
-
-SMART_LABEL_RE_PATTERN = (
-    rf'(?P<eff>{_ID})\(\(\)=>\((?P<models>{_ID})\(\),(?P<get>{_ID})\((?P<msg>{_ID})\)\),'
-    rf'\(\)=>{{(?P<set>{_ID})\((?P<mvar>{_ID}),(?P=models)\(\)\.find\((?P<it>{_ID})=>(?P=it)\.id===(?P=get)\((?P=msg)\)\.model\)\)}}\),'
-    rf'(?P=eff)\(\(\)=>\((?P=get)\((?P=mvar)\),(?P<i18n>{_ID})\(\),(?P=get)\((?P=msg)\)\),'
-    rf'\(\)=>{{(?P=set)\((?P<nvar>{_ID}),(?P=get)\((?P=mvar)\)\?(?P<loc>{_ID})\((?P=get)\((?P=mvar)\),(?P=i18n)\(\)\.language\):'
-    rf'(?P=get)\((?P=msg)\)\.modelName\|\|(?P=get)\((?P=msg)\)\.model\)}}\)'
-)
-SMART_ARENA_RE_PATTERN = rf'(?P<sel>{_ID})&&\((?P<msg>{_ID})\.selectedModelId=(?P=sel),(?P=msg)\.arena=!0\)'
-
-RICH_CUSTOM_CSS = f"""{CUSTOM_CSS_MARKER}
-/* 1. Seamless #0d0d0d transition between the dark left sidebar and Chat Background Image */
-.dark #sidebar,
-.dark [id="sidebar"],
-.dark div:has(> #pinned-menu-items-list),
-.dark .border-gray-850\\/30 {{
-  border-inline-end-color: transparent !important;
-  border-right-color: transparent !important;
-}}
-
-.dark [data-main-chat-pane]:has(div[style*="background-image"]),
-.dark div:has(> .relative > [data-main-chat-pane] div[style*="background-image"]),
-.dark div:has(> .relative > [data-main-chat-pane] div[style*="background-image"]) [data-panel-tab-bar] {{
-  background-color: var(--color-gray-950, #0d0d0d) !important;
-  border-color: transparent !important;
-}}
-
-/* Replace Open WebUI's flat 90% gray-900 (#171717) overlay with a smooth left->right #0d0d0d dissolve
-   so x=0 matches the #0d0d0d sidebar identically and the right-side dusk horizon shines clearly */
-.dark [data-main-chat-pane] div[style*="background-image"] + div {{
-  background: linear-gradient(
-    90deg,
-    var(--color-gray-950, #0d0d0d) 0%,
-    var(--color-gray-950, #0d0d0d) 7%,
-    rgba(13, 13, 13, 0.90) 18%,
-    rgba(13, 13, 13, 0.56) 36%,
-    rgba(13, 13, 13, 0.26) 64%,
-    rgba(13, 13, 13, 0.12) 100%
-  ) !important;
-}}
-
-.dark [data-main-chat-pane]:has(div[style*="background-image"]) div.bottom-0.bg-linear-to-t {{
-  background: transparent !important;
-}}
-
-/* 2. Editorial rounded cards & side-by-side 2-up/3-up gallery for inline Markdown news & web photos */
-div.relative.group:has(> button > img[data-cy="image"][src$="/favicon.png"]),
-p:has(> div:only-child > button > img[data-cy="image"][src$="/favicon.png"]),
-#response-content-container div.relative.group:has(> [data-cy="image-unavailable"]),
-.markdown-prose div.relative.group:has(> [data-cy="image-unavailable"]) {{
-  display: none !important;
-}}
-
-#response-content-container img:not([class*="favicon"]):not([class*="size-"]):not([width="16"]):not([width="32"]),
-.markdown-prose img:not([class*="favicon"]):not([class*="size-"]):not([width="16"]):not([width="32"]) {{
-  display: block;
-  width: auto;
-  max-width: min(100%, 600px);
-  max-height: 280px;
-  object-fit: cover;
-  border-radius: 14px;
-  margin: 0.7rem 0 0.85rem 0;
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
-}}
-
-/* Multi-image paragraph (`![a](u1) ![b](u2)`): responsive side-by-side equal-height grid */
-#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]),
-.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) {{
-  display: grid !important;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)) !important;
-  gap: 12px !important;
-  align-items: stretch !important;
-  margin: 0.8rem 0 0.95rem 0 !important;
-}}
-
-#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]) > div,
-.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) > div,
-#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]) > div > button,
-.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) > div > button {{
-  width: 100% !important;
-  height: 100% !important;
-  display: block !important;
-}}
-
-#response-content-container p:has(> div:nth-of-type(2) img[data-cy="image"]) img[data-cy="image"],
-.markdown-prose p:has(> div:nth-of-type(2) img[data-cy="image"]) img[data-cy="image"] {{
-  width: 100% !important;
-  height: 215px !important;
-  max-height: 215px !important;
-  max-width: 100% !important;
-  object-fit: cover !important;
-  margin: 0 !important;
-}}
-
-/* Consecutive single-image paragraphs (`![a](u1)\n\n![b](u2)` in existing chats): side-by-side on desktop */
-@media (min-width: 641px) {{
-  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]),
-  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]),
-  .markdown-prose p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]),
-  .markdown-prose p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) {{
-    display: inline-block !important;
-    width: calc(50% - 7px) !important;
-    vertical-align: top !important;
-    margin: 0.65rem 12px 0.85rem 0 !important;
-  }}
-  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]),
-  .markdown-prose p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) {{
-    margin-right: 0 !important;
-  }}
-  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) > div,
-  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) > div,
-  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) > div > button,
-  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) > div > button {{
-    width: 100% !important;
-    display: block !important;
-  }}
-  #response-content-container p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) img[data-cy="image"],
-  #response-content-container p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) img[data-cy="image"],
-  .markdown-prose p:has(> div:only-child img[data-cy="image"]):has(+ p > div:only-child img[data-cy="image"]) img[data-cy="image"],
-  .markdown-prose p:has(> div:only-child img[data-cy="image"]) + p:has(> div:only-child img[data-cy="image"]) img[data-cy="image"] {{
-    width: 100% !important;
-    height: 215px !important;
-    max-height: 215px !important;
-    max-width: 100% !important;
-    object-fit: cover !important;
-    margin: 0 !important;
-  }}
-}}
-
-#response-content-container img:not([class*="favicon"]):not([class*="size-"]):hover,
-.markdown-prose img:not([class*="favicon"]):not([class*="size-"]):hover {{
-  transform: translateY(-1px) scale(1.006);
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.36);
-}}
-
-@media (max-width: 640px) {{
-  #response-content-container img:not([class*="favicon"]):not([class*="size-"]),
-  .markdown-prose img:not([class*="favicon"]):not([class*="size-"]) {{
-    width: 100%;
-    max-height: 220px;
-    border-radius: 12px;
-  }}
-}}
-"""
-
-
 def _render_smart_label_replacement(m) -> str:
     g = m.groupdict()
     return (
@@ -764,226 +602,194 @@ def _render_smart_label_replacement(m) -> str:
     )
 
 
-def _ensure_index_importmap(pkg: Path, chunk_name: str, chunk_bytes: bytes) -> None:
-    import hashlib
-    import json
-    import re as _re
-
-    idx_path = pkg / "frontend" / "index.html"
-    if not idx_path.is_file():
-        print("index.html: not found, importmap skipped")
-        return
-    ver = hashlib.sha256(chunk_bytes).hexdigest()[:8]
-    raw = idx_path.read_text(encoding="utf-8")
-    nl = "\r\n" if "\r\n" in raw else "\n"
-    src = raw.replace("\r\n", "\n")
-    imports_map = {}
-    existing = _re.search(
-        _re.escape(IMPORTMAP_MARKER) + r'\n\s*<script type="importmap">(.*?)</script>',
-        src,
-        _re.S,
-    )
-    if existing:
-        try:
-            imports_map = dict((json.loads(existing.group(1)) or {}).get("imports") or {})
-        except Exception:
-            imports_map = {}
-    key = f"/_app/immutable/chunks/{chunk_name}"
-    imports_map[key] = f"{key}?v={ver}"
-    payload = json.dumps({"imports": dict(sorted(imports_map.items()))}, separators=(",", ":"))
-    tag = f'{IMPORTMAP_MARKER}\n\t\t<script type="importmap">{payload}</script>'
-    if IMPORTMAP_MARKER in src:
-        new_src = _re.sub(
-            _re.escape(IMPORTMAP_MARKER) + r'\n\s*<script type="importmap">.*?</script>',
-            tag,
-            src,
-            count=1,
-            flags=_re.S,
-        )
-        if new_src != src:
-            idx_path.write_text(new_src.replace("\n", nl), encoding="utf-8")
-            print(f"index.html: updated importmap ({chunk_name}?v={ver})")
-        else:
-            print(f"index.html: importmap already up to date ({chunk_name}?v={ver})")
-        return
-    anchor = '<meta charset="utf-8" />'
-    if anchor not in src:
-        print("index.html: <meta charset> anchor not found, importmap skipped")
-        return
-    new_src = src.replace(anchor, f"{anchor}\n\t\t{tag}", 1)
-    idx_path.write_text(new_src.replace("\n", nl), encoding="utf-8")
-    print(f"index.html: patched importmap cache-bust ({chunk_name}?v={ver})")
-
-
-def patch_usage_badge(pkg: Path) -> None:
-    import re as _re
-
-    chunks_dir = pkg / "frontend" / "_app" / "immutable" / "chunks"
-    if not chunks_dir.is_dir():
-        print("frontend chunks: directory not found, patch skipped")
-        return
-    rx = _re.compile(USAGE_BADGE_RE_PATTERN)
-    der_rx = _re.compile(rf"let {_ID}=({_ID})\(\(\)=>\(")
-    for chunk in sorted(chunks_dir.glob("*.js")):
-        if not chunk.is_file():
-            continue
-        src = chunk.read_text(encoding="utf-8")
-        if USAGE_BADGE_MARKER in src:
-            print(f"{chunk.name}: already patched (inline tok/s badge)")
-            _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
-            return
-        matches = list(rx.finditer(src))
-        if len(matches) == 1:
-            m = matches[0]
-            dm = der_rx.search(src, m.end(), m.end() + 500) or der_rx.search(src, max(0, m.start() - 500), m.start())
-            if not dm:
-                print(f"{chunk.name}: derived helper not found near usage badge, patch skipped")
-                return
-            rep = _render_usage_badge_replacement(m, dm.group(1))
-            patched = src[:m.start()] + rep + src[m.end():]
-            chunk.write_text(patched, encoding="utf-8")
-            print(f"{chunk.name}: patched (inline tok/s badge)")
-            _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
-            return
-    print("frontend chunks: usage badge target not found, patch skipped")
-
-
-def patch_smart_model_badge(pkg: Path) -> None:
-    """Display the resolved router tier (`⚡⚡ Flash (GPU) · 💡 Smart`, `🧠 Pro · 💡 Smart`, etc.) when `auto` is used,
-    without triggering blind Arena toasts or mutating `message.model` away from `auto`."""
-    import re as _re
-
-    chunks_dir = pkg / "frontend" / "_app" / "immutable" / "chunks"
-    if not chunks_dir.is_dir():
-        return
-    lbl_rx = _re.compile(SMART_LABEL_RE_PATTERN)
-    v2_rx = _re.compile(
-        _re.escape(SMART_LABEL_MARKER)
-        + rf'(?P<eff>{_ID})\(\(\)=>\((?P<models>{_ID})\(\),(?P<get>{_ID})\((?P<msg>{_ID})\)\),'
-        + rf'\(\)=>{{const _m=(?P=get)\((?P=msg)\),_auto=_m\.model==="auto"\|\|_m\.model==="local-auto",'
-        + rf'_tid=_auto&&_m\.selectedModelId\?_m\.selectedModelId:_m\.model;'
-        + rf'(?P<set>{_ID})\((?P<mvar>{_ID}),(?P=models)\(\)\.find\((?P<it>{_ID})=>(?P=it)\.id===_tid\)\|\|'
-        + rf'(?P=models)\(\)\.find\((?P=it)=>(?P=it)\.id===_m\.model\)\)}}\),'
-        + rf'(?P=eff)\(\(\)=>\((?P=get)\((?P=mvar)\),(?P<i18n>{_ID})\(\),(?P=get)\((?P=msg)\)\),'
-        + rf'\(\)=>{{.*?'
-        + rf'(?P=set)\((?P<nvar>{_ID}),(?P=get)\((?P=mvar)\)\?(?P<loc>{_ID})\((?P=get)\((?P=mvar)\),(?P=i18n)\(\)\.language\):_m\.modelName\|\|_m\.model\)}}\)'
-        + _re.escape(SMART_LABEL_END),
-        _re.S,
-    )
-    arena_rx = _re.compile(SMART_ARENA_RE_PATTERN)
-    lbl_done = False
-    arena_done = False
-
-    for chunk in sorted(chunks_dir.glob("*.js")):
-        if not chunk.is_file():
-            continue
-        src = chunk.read_text(encoding="utf-8")
-        changed = False
-        if SMART_LABEL_MARKER in src:
-            lbl_done = True
-            _start = src.find(SMART_LABEL_MARKER)
-            _end_idx = src.find(SMART_LABEL_END, _start)
-            if _end_idx != -1:
-                _end = _end_idx + len(SMART_LABEL_END)
-                _existing = src[_start:_end]
-                _vm = v2_rx.fullmatch(_existing)
-                if _vm:
-                    _rendered = _render_smart_label_replacement(_vm)
-                    if _rendered != _existing:
-                        src = src[:_start] + _rendered + src[_end:]
-                        changed = True
-                        print(f"{chunk.name}: updated v2 (💡 Smart (<Model>) badge)")
-            if not changed:
-                _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
-        elif SMART_LABEL_V1_MARKER in src and not lbl_done:
-            v1_rx = _re.compile(
-                _re.escape(SMART_LABEL_V1_MARKER)
-                + rf'(?P<eff>{_ID})\(\(\)=>\((?P<models>{_ID})\(\),(?P<get>{_ID})\((?P<msg>{_ID})\)\),'
-                + rf'\(\)=>{{const _m=(?P=get)\((?P=msg)\),_auto=_m\.model==="auto"\|\|_m\.model==="local-auto",'
-                + rf'_tid=_auto&&_m\.selectedModelId\?_m\.selectedModelId:_m\.model;'
-                + rf'(?P<set>{_ID})\((?P<mvar>{_ID}),(?P=models)\(\)\.find\((?P<it>{_ID})=>(?P=it)\.id===_tid\)\|\|'
-                + rf'.*?(?P=set)\((?P<nvar>{_ID}),(?P=get)\((?P=mvar)\)\?(?P<loc>{_ID})\((?P=get)\((?P=mvar)\),(?P<i18n>{_ID})\(\)\.language\):_m\.modelName\|\|_m\.model\)}}\)',
-                _re.S,
-            )
-            vms = list(v1_rx.finditer(src))
-            if len(vms) == 1:
-                vm = vms[0]
-                src = src[:vm.start()] + _render_smart_label_replacement(vm) + src[vm.end():]
-                changed = True
-                lbl_done = True
-                print(f"{chunk.name}: upgraded v1 -> v2 (💡 Smart (<Model>) badge)")
-        elif not lbl_done:
-            ms = list(lbl_rx.finditer(src))
-            if len(ms) == 1:
-                m = ms[0]
-                src = src[:m.start()] + _render_smart_label_replacement(m) + src[m.end():]
-                changed = True
-                lbl_done = True
-                print(f"{chunk.name}: patched (💡 Smart (<Model>) badge)")
-
-        if SMART_ARENA_MARKER in src:
-            arena_done = True
-            if not changed:
-                _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
-        elif not arena_done:
-            ams = list(arena_rx.finditer(src))
-            if len(ams) == 1:
-                am = ams[0]
-                g = am.groupdict()
-                rep = (
-                    f'{SMART_ARENA_MARKER}{g["sel"]}&&('
-                    f'{g["msg"]}.selectedModelId={g["sel"]},'
-                    f'{g["msg"]}.model!=="auto"&&{g["msg"]}.model!=="local-auto"&&({g["msg"]}.arena=!0))'
-                )
-                src = src[:am.start()] + rep + src[am.end():]
-                changed = True
-                arena_done = True
-                print(f"{chunk.name}: patched (smart selected_model_id non-arena guard)")
-
-        if changed:
-            chunk.write_text(src, encoding="utf-8")
-            _ensure_index_importmap(pkg, chunk.name, chunk.read_bytes())
-
-    if not lbl_done:
-        print("frontend chunks: smart model badge target not found, patch skipped")
-    if not arena_done:
-        print("frontend chunks: smart selected_model_id guard target not found, patch skipped")
-
-
-def patch_custom_css(pkg: Path) -> None:
-    """Ensure `static/custom.css` has editorial photo styling + seamless #0d0d0d sidebar/wallpaper fade,
-    and cache-bust `/static/custom.css?v=<hash>` in `frontend/index.html`."""
-    import hashlib
-    import re as _re
-
-    css_targets = [p for p in (pkg / "static" / "custom.css", pkg / "frontend" / "static" / "custom.css") if p.parent.is_dir()]
+def patch_custom_css(pkg: Path) -> str | None:
+    """Deploy sibling `custom.css` into Open WebUI static dirs and return its 8-char sha256 version."""
+    if not CUSTOM_CSS_FILE.is_file():
+        print(f"custom.css: source missing ({CUSTOM_CSS_FILE}), skipped")
+        return None
+    css_text = CUSTOM_CSS_FILE.read_text(encoding="utf-8").replace("\r\n", "\n")
+    css_targets = [
+        p for p in (pkg / "static" / "custom.css", pkg / "frontend" / "static" / "custom.css")
+        if p.parent.is_dir()
+    ]
     if not css_targets:
         print("custom.css: static folder not found, skipped")
-        return
-    css_bytes = RICH_CUSTOM_CSS.encode("utf-8")
+        return None
     for css_path in css_targets:
-        cur = css_path.read_text(encoding="utf-8") if css_path.is_file() else ""
-        if cur != RICH_CUSTOM_CSS:
-            css_path.write_text(RICH_CUSTOM_CSS, encoding="utf-8")
+        cur = css_path.read_text(encoding="utf-8").replace("\r\n", "\n") if css_path.is_file() else ""
+        if cur != css_text:
+            css_path.write_text(css_text, encoding="utf-8", newline="\n")
             print(f"{css_path.relative_to(pkg)}: updated (editorial photos + seamless #0d0d0d wallpaper fade)")
         else:
             print(f"{css_path.relative_to(pkg)}: already up to date")
+    return hashlib.sha256(css_text.encode("utf-8")).hexdigest()[:8]
 
-    ver = hashlib.sha256(css_bytes).hexdigest()[:8]
+
+def patch_frontend(pkg: Path) -> None:
+    """Single-pass frontend chunk patcher (O(1) importmap probe on warm boots) + batched index.html update."""
     idx_path = pkg / "frontend" / "index.html"
-    if idx_path.is_file():
-        raw = idx_path.read_text(encoding="utf-8")
-        nl = "\r\n" if "\r\n" in raw else "\n"
-        src = raw.replace("\r\n", "\n")
-        new_src = _re.sub(
+    chunks_dir = pkg / "frontend" / "_app" / "immutable" / "chunks"
+
+    idx_raw = idx_path.read_text(encoding="utf-8") if idx_path.is_file() else None
+    idx_nl = ("\r\n" if "\r\n" in idx_raw else "\n") if idx_raw is not None else "\n"
+    idx_src = idx_raw.replace("\r\n", "\n") if idx_raw is not None else None
+
+    existing_imports: dict[str, str] = {}
+    if idx_src is not None:
+        m_imp = IMPORTMAP_BLOCK_RE.search(idx_src)
+        if m_imp:
+            try:
+                existing_imports = dict((json.loads(m_imp.group(1)) or {}).get("imports") or {})
+            except Exception:
+                existing_imports = {}
+
+    usage_done = lbl_done = arena_done = False
+    matched_hashes: dict[str, str] = {}
+
+    def _process_chunk(chunk: Path) -> None:
+        nonlocal usage_done, lbl_done, arena_done
+        raw_bytes = chunk.read_bytes()
+        src = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+        changed = touched = False
+
+        if not usage_done:
+            if USAGE_BADGE_MARKER in src:
+                usage_done = touched = True
+                print(f"{chunk.name}: already patched (inline tok/s badge)")
+            elif 'allowHTML:!0,placement:"bottom",children:(' in src:
+                ms = list(USAGE_BADGE_RE.finditer(src))
+                if len(ms) == 1:
+                    m = ms[0]
+                    dm = DERIVED_RE.search(src, m.end(), m.end() + 500) or DERIVED_RE.search(src, max(0, m.start() - 500), m.start())
+                    usage_done = True
+                    if dm:
+                        src = src[:m.start()] + _render_usage_badge_replacement(m, dm.group(1)) + src[m.end():]
+                        changed = touched = True
+                        print(f"{chunk.name}: patched (inline tok/s badge)")
+                    else:
+                        print(f"{chunk.name}: derived helper not found near usage badge, patch skipped")
+
+        if not lbl_done:
+            if SMART_LABEL_MARKER in src:
+                lbl_done = touched = True
+                start = src.find(SMART_LABEL_MARKER)
+                end_idx = src.find(SMART_LABEL_END, start)
+                if end_idx != -1:
+                    end = end_idx + len(SMART_LABEL_END)
+                    existing = src[start:end]
+                    vm = SMART_LABEL_V2_RE.fullmatch(existing)
+                    if vm:
+                        rendered = _render_smart_label_replacement(vm)
+                        if rendered != existing:
+                            src = src[:start] + rendered + src[end:]
+                            changed = True
+                            print(f"{chunk.name}: updated v2 (💡 Smart (<Model>) badge)")
+            elif ".modelName||" in src:
+                ms = list(SMART_LABEL_RE.finditer(src))
+                if len(ms) == 1:
+                    m = ms[0]
+                    src = src[:m.start()] + _render_smart_label_replacement(m) + src[m.end():]
+                    changed = touched = lbl_done = True
+                    print(f"{chunk.name}: patched (💡 Smart (<Model>) badge)")
+
+        if not arena_done:
+            if SMART_ARENA_MARKER in src:
+                arena_done = touched = True
+            elif ".selectedModelId=" in src:
+                ams = list(SMART_ARENA_RE.finditer(src))
+                if len(ams) == 1:
+                    am = ams[0]
+                    g = am.groupdict()
+                    rep = (
+                        f'{SMART_ARENA_MARKER}{g["sel"]}&&('
+                        f'{g["msg"]}.selectedModelId={g["sel"]},'
+                        f'{g["msg"]}.model!=="auto"&&{g["msg"]}.model!=="local-auto"&&({g["msg"]}.arena=!0))'
+                    )
+                    src = src[:am.start()] + rep + src[am.end():]
+                    changed = touched = arena_done = True
+                    print(f"{chunk.name}: patched (smart selected_model_id non-arena guard)")
+
+        if changed:
+            chunk.write_text(src, encoding="utf-8")
+            raw_bytes = chunk.read_bytes()
+        if touched:
+            matched_hashes[chunk.name] = hashlib.sha256(raw_bytes).hexdigest()[:8]
+
+    if not chunks_dir.is_dir():
+        print("frontend chunks: directory not found, patch skipped")
+    else:
+        seen: set[str] = set()
+        for key in existing_imports:
+            if isinstance(key, str) and key.startswith("/_app/immutable/chunks/"):
+                cand = chunks_dir / key.rsplit("/", 1)[-1]
+                if cand.is_file() and cand.name not in seen:
+                    seen.add(cand.name)
+                    _process_chunk(cand)
+                    if usage_done and lbl_done and arena_done:
+                        break
+        if not (usage_done and lbl_done and arena_done):
+            for chunk in sorted(chunks_dir.glob("*.js")):
+                if chunk.name in seen or not chunk.is_file():
+                    continue
+                _process_chunk(chunk)
+                if usage_done and lbl_done and arena_done:
+                    break
+        if not usage_done:
+            print("frontend chunks: usage badge target not found, patch skipped")
+        if not lbl_done:
+            print("frontend chunks: smart model badge target not found, patch skipped")
+        if not arena_done:
+            print("frontend chunks: smart selected_model_id guard target not found, patch skipped")
+
+    css_ver = patch_custom_css(pkg)
+
+    if idx_src is None:
+        print("index.html: not found, importmap/custom.css skipped")
+        return
+
+    new_idx = idx_src
+    idx_changes = []
+    if matched_hashes:
+        imports_map = {
+            k: v for k, v in existing_imports.items()
+            if isinstance(k, str)
+            and k.startswith("/_app/immutable/chunks/")
+            and (chunks_dir / k.rsplit("/", 1)[-1]).is_file()
+        }
+        for name, ver in matched_hashes.items():
+            key = f"/_app/immutable/chunks/{name}"
+            imports_map[key] = f"{key}?v={ver}"
+        payload = json.dumps({"imports": dict(sorted(imports_map.items()))}, separators=(",", ":"))
+        tag = f'{IMPORTMAP_MARKER}\n\t\t<script type="importmap">{payload}</script>'
+        if IMPORTMAP_MARKER in new_idx:
+            cand = IMPORTMAP_BLOCK_RE.sub(lambda _: tag, new_idx, count=1)
+            if cand != new_idx:
+                new_idx = cand
+                idx_changes.append("importmap")
+        else:
+            anchor = '<meta charset="utf-8" />'
+            if anchor in new_idx:
+                new_idx = new_idx.replace(anchor, f"{anchor}\n\t\t{tag}", 1)
+                idx_changes.append("importmap")
+            else:
+                print("index.html: <meta charset> anchor not found, importmap skipped")
+
+    if css_ver:
+        cand = re.sub(
             r'href="/static/custom\.css(?:\?v=[0-9a-f]+)?"',
-            f'href="/static/custom.css?v={ver}"',
-            src,
+            lambda _: f'href="/static/custom.css?v={css_ver}"',
+            new_idx,
             count=1,
         )
-        if new_src != src:
-            idx_path.write_text(new_src.replace("\n", nl), encoding="utf-8")
-            print(f"index.html: cache-busted custom.css (?v={ver})")
+        if cand != new_idx:
+            new_idx = cand
+            idx_changes.append(f"custom.css?v={css_ver}")
+
+    if new_idx != idx_src:
+        idx_path.write_text(new_idx.replace("\n", idx_nl), encoding="utf-8")
+        print(f"index.html: updated ({', '.join(idx_changes)})")
+    else:
+        print("index.html: already up to date")
 
 
 def main() -> int:
@@ -995,9 +801,7 @@ def main() -> int:
     patch_main(pkg)
     patch_discovery(pkg)
     patch_image_tools(pkg)
-    patch_usage_badge(pkg)
-    patch_smart_model_badge(pkg)
-    patch_custom_css(pkg)
+    patch_frontend(pkg)
     return 0
 
 

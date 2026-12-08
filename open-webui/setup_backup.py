@@ -161,7 +161,6 @@ def export_setup(db_path: Path, out_path: Path) -> int:
                 meta = json.loads(meta_raw) if isinstance(meta_raw, str) and meta_raw else (meta_raw or {})
             except Exception:
                 meta = {}
-            # Strip any uploaded local user avatar hashes that wouldn't exist on a fresh install unless built-in
             models_out.append({
                 "id": mid,
                 "base_model_id": base_id,
@@ -225,26 +224,20 @@ def restore_setup(db_path: Path, snap_path: Path, dry_run: bool = False) -> int:
             )
 
         model_cols = {r[1] for r in con.execute("PRAGMA table_info(model)").fetchall()}
-        has_version_id = "version_id" in model_cols
+        extra_col, extra_val = (", version_id", ", NULL") if "version_id" in model_cols else ("", "")
+        upsert_sql = (
+            f"INSERT INTO model (id, user_id, base_model_id, name, params, meta, updated_at, created_at, is_active{extra_col}) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?{extra_val}) "
+            "ON CONFLICT(id) DO UPDATE SET base_model_id = excluded.base_model_id, name = excluded.name, "
+            "params = excluded.params, meta = excluded.meta, updated_at = excluded.updated_at, is_active = excluded.is_active"
+        )
         for m in models:
             params_json = json.dumps(_unscrub_value(m.get("params") or {}, ot_secret), ensure_ascii=False)
             meta_json = json.dumps(_unscrub_value(m.get("meta") or {}, ot_secret), ensure_ascii=False)
-            if has_version_id:
-                con.execute(
-                    "INSERT INTO model (id, user_id, base_model_id, name, params, meta, updated_at, created_at, is_active, version_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
-                    "ON CONFLICT(id) DO UPDATE SET base_model_id = excluded.base_model_id, name = excluded.name, "
-                    "params = excluded.params, meta = excluded.meta, updated_at = excluded.updated_at, is_active = excluded.is_active",
-                    (m["id"], owner_id, m.get("base_model_id"), m["name"], params_json, meta_json, now_ts, now_ts, int(m.get("is_active", 1))),
-                )
-            else:
-                con.execute(
-                    "INSERT INTO model (id, user_id, base_model_id, name, params, meta, updated_at, created_at, is_active) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET base_model_id = excluded.base_model_id, name = excluded.name, "
-                    "params = excluded.params, meta = excluded.meta, updated_at = excluded.updated_at, is_active = excluded.is_active",
-                    (m["id"], owner_id, m.get("base_model_id"), m["name"], params_json, meta_json, now_ts, now_ts, int(m.get("is_active", 1))),
-                )
+            con.execute(
+                upsert_sql,
+                (m["id"], owner_id, m.get("base_model_id"), m["name"], params_json, meta_json, now_ts, now_ts, int(m.get("is_active", 1))),
+            )
         con.commit()
     finally:
         con.close()
